@@ -155,6 +155,29 @@
           </el-menu-item>
         </el-sub-menu>
 
+        <el-sub-menu index="vision-group">
+          <template #title>
+            <el-icon><VideoCamera /></el-icon>
+            <span>视觉检测</span>
+          </template>
+          <el-menu-item index="/vision/servers">
+            <el-icon><Aim /></el-icon>
+            <template #title><span>服务器状态</span></template>
+          </el-menu-item>
+          <el-menu-item index="/vision/tasks">
+            <el-icon><VideoCamera /></el-icon>
+            <template #title><span>任务管理</span></template>
+          </el-menu-item>
+          <el-menu-item index="/vision/results">
+            <el-icon><DataLine /></el-icon>
+            <template #title><span>分析记录</span></template>
+          </el-menu-item>
+          <el-menu-item index="/vision/alarms">
+            <el-icon><Bell /></el-icon>
+            <template #title><span>视觉告警</span></template>
+          </el-menu-item>
+        </el-sub-menu>
+
         <el-sub-menu index="admin-group">
           <template #title>
             <el-icon><User /></el-icon>

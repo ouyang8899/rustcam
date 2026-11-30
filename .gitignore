@@ -1,3 +1,6 @@
+# rustcam-browser runtime cache
+browser-cache/
+
 # Cargo/Rust
 debug/
 target/
@@ -86,6 +89,12 @@ logs/
 /.superpowers
 /timescaledb
 /testenv
+/sdk-tool/
+!/scripts/
+/scripts/*
+!/scripts/setup_opencv.ps1
+!/scripts/setup_ort.ps1
+!/scripts/vision_smoke.ps1
 /*.ps1
 /*.txt
 /clientapp/build-relwithdebug

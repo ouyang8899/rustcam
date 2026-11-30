@@ -178,6 +178,26 @@ const routes = [
         name: 'PlayerWallDesigner',
         component: () => import('../views/PlayerWallDesigner.vue'),
       },
+      {
+        path: 'vision/servers',
+        name: 'VisionServers',
+        component: () => import('../views/vision/VisionServers.vue'),
+      },
+      {
+        path: 'vision/tasks',
+        name: 'VisionTasks',
+        component: () => import('../views/vision/VisionTasks.vue'),
+      },
+      {
+        path: 'vision/results',
+        name: 'VisionResults',
+        component: () => import('../views/vision/VisionResults.vue'),
+      },
+      {
+        path: 'vision/alarms',
+        name: 'VisionAlarms',
+        component: () => import('../views/vision/VisionAlarms.vue'),
+      },
     ],
   },
   {

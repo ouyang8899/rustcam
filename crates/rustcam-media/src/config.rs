@@ -59,6 +59,8 @@ pub struct AppConfig {
     pub rtsp_server: TcpRtpServerConfig,
     #[serde(default)]
     pub drone: DroneClientConfig,
+    #[serde(default)]
+    pub vision: crate::vision::config::VisionConfig,
 }
 
 /// 主服务侧只需要 drone-service 的 gRPC 地址（控制面参数在 drone-service 自己的 drone.toml）。
@@ -463,6 +465,7 @@ impl Default for AppConfig {
             recovery: RecoveryConfig::default(),
             rtsp_server: TcpRtpServerConfig::default(),
             drone: DroneClientConfig::default(),
+            vision: crate::vision::config::VisionConfig::default(),
         }
     }
 }
@@ -475,7 +478,9 @@ impl AppConfig {
     pub fn load_from_file<P: AsRef<Path>>(path: P) -> anyhow::Result<Self> {
         let path = path.as_ref();
         if !path.exists() {
-            let default_config = AppConfig::default();
+            let mut default_config = AppConfig::default();
+            default_config.vision.apply_env();
+            default_config.vision.validate()?;
             default_config.save_to_file(path)?;
             return Ok(default_config);
         }
@@ -485,9 +490,11 @@ impl AppConfig {
             .build()
             .with_context(|| format!("Failed to load config from {:?}", path))?;
 
-        let config: AppConfig = settings
+        let mut config: AppConfig = settings
             .try_deserialize()
             .context("Failed to deserialize config")?;
+        config.vision.apply_env();
+        config.vision.validate()?;
         Ok(config)
     }
 

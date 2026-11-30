@@ -776,3 +776,38 @@ Ticket 一次性，断开重连需重新申请。
 9. **前端字段名与后端不一致**：`PUT /api/v1/users/{id}/roles` 前端发送 `{roles}`，后端要求 `{role_ids: [uuid]}`；`PUT /api/v1/roles/{id}/permissions` 前端发送 `{permissions}`，后端要求 `{permission_ids: [uuid]}`。
 
 10. **无 OpenAPI 描述文件**：仓库中没有 `utoipa` / `paperclip` / `swagger.json`，接口契约仅由 `src/api/http/routes.rs` 的路由表与本文档维护。新增或修改接口时请同步更新本文档。
+
+## 视觉分析（vision）
+
+视觉分析服务的上报/注册/心跳通过共享令牌 `X-Vision-Token` 与平台通信，不参与 JWT 鉴权；查询与转发接口使用平台 JWT，并按 `vision:view` / `vision:manage` 授权。
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| POST | `/api/v1/vision/ingest` | 视觉节点上报指标、检测与事件；事件同时落 `alarms` |
+| POST | `/api/v1/vision/nodes` | 视觉节点注册，返回心跳间隔 |
+| POST | `/api/v1/vision/nodes/{node_id}/heartbeat` | 节点心跳，返回平台分配的任务清单（M1 为空） |
+| GET | `/api/v1/vision/nodes` | 节点列表（JWT + vision:view） |
+| GET | `/api/v1/vision/results` | 分析结果查询（JWT + vision:view），支持 `task_id`、`device_tag`、`channel_tag`、`start`、`end`、`limit`、`offset` |
+| GET | `/api/v1/vision/servers/{node_id}/health` | 转发健康检查到已注册视觉节点的 `/api/v1/health`（JWT + vision:view） |
+| GET | `/api/v1/vision/servers/{node_id}/tasks` | 转发查询该视觉节点的任务列表（JWT + vision:view） |
+| POST | `/api/v1/vision/servers/{node_id}/tasks` | 转发提交任务，请求体原样透传（JWT + vision:manage） |
+| DELETE | `/api/v1/vision/servers/{node_id}/tasks/{task_id}` | 转发删除该视觉节点的任务（JWT + vision:manage） |
+
+转发路由仅接受注册表中的 `{node_id}` 与 `base_url`，不接受调用方传入的上游地址；`X-Vision-Token` 由节点存储密文解密得到。节点未注册返回 404，密钥未配置或令牌解密失败返回 503，均不会向上游发起未鉴权请求；上游不可达或读取响应体失败返回 502。
+
+上报示例：
+
+```json
+{
+  "task_id": "t-1",
+  "node_id": "node-a",
+  "kind": "live",
+  "target": { "device_tag": "dev-1", "channel_tag": "ch-1" },
+  "ts": "2026-11-28T00:00:00Z",
+  "metrics": { "width": 1280, "height": 720, "sharpness": 120.5 },
+  "detections": [],
+  "events": [{ "type": "vision_motion", "message": "motion 0.5" }]
+}
+```
+
+`ingest_token` 未配置时，上述三个写入接口一律返回 401。

@@ -1,3 +1,5 @@
+#![allow(clippy::too_many_arguments)]
+
 use crate::domain::server::{Server, ServerType};
 use crate::domain::{
     Channel, Device, DeviceStatus, DeviceType, Protocol, PullUrl, PushUrl, Recording,
@@ -2579,5 +2581,151 @@ pub async fn segment_count_filtered(
     start_time: Option<RbatisDateTime>,
     end_time: Option<RbatisDateTime>,
 ) -> rbatis::Result<i64> {
+    impled!()
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct VisionNodeRow {
+    pub node_id: String,
+    pub addr: String,
+    pub base_url: String,
+    pub task_token_enc: String,
+    pub capacity: i32,
+    pub version: String,
+    pub engines: String,
+    pub models: String,
+    pub capabilities: String,
+    pub state: String,
+    pub last_heartbeat: RbatisDateTime,
+    pub created_at: RbatisDateTime,
+    pub updated_at: RbatisDateTime,
+}
+
+fn parse_string_list(text: &str) -> Vec<String> {
+    serde_json::from_str::<Vec<String>>(text).unwrap_or_default()
+}
+
+impl From<VisionNodeRow> for crate::domain::vision::VisionNode {
+    fn from(row: VisionNodeRow) -> Self {
+        crate::domain::vision::VisionNode {
+            node_id: row.node_id,
+            addr: row.addr,
+            base_url: row.base_url,
+            task_token: String::new(),
+            task_token_enc: row.task_token_enc,
+            capacity: row.capacity,
+            version: row.version,
+            engines: parse_string_list(&row.engines),
+            models: parse_string_list(&row.models),
+            capabilities: parse_string_list(&row.capabilities),
+            state: row.state,
+            last_heartbeat: chrono::DateTime::from_timestamp(
+                row.last_heartbeat.unix_timestamp(),
+                0,
+            )
+            .unwrap_or_else(chrono::Utc::now),
+            created_at: chrono::DateTime::from_timestamp(row.created_at.unix_timestamp(), 0)
+                .unwrap_or_else(chrono::Utc::now),
+            updated_at: chrono::DateTime::from_timestamp(row.updated_at.unix_timestamp(), 0)
+                .unwrap_or_else(chrono::Utc::now),
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct VisionAnalysisRow {
+    pub id: i64,
+    pub task_id: String,
+    pub node_id: String,
+    pub device_tag: String,
+    pub channel_tag: String,
+    pub kind: String,
+    pub ts: RbatisDateTime,
+    pub metrics: String,
+    pub detections: String,
+    pub events: String,
+    pub created_at: RbatisDateTime,
+}
+
+impl From<VisionAnalysisRow> for crate::domain::vision::VisionAnalysis {
+    fn from(row: VisionAnalysisRow) -> Self {
+        crate::domain::vision::VisionAnalysis {
+            id: row.id,
+            task_id: row.task_id,
+            node_id: row.node_id,
+            device_tag: row.device_tag,
+            channel_tag: row.channel_tag,
+            kind: row.kind,
+            ts: chrono::DateTime::from_timestamp(row.ts.unix_timestamp(), 0)
+                .unwrap_or_else(chrono::Utc::now),
+            metrics: serde_json::from_str(&row.metrics).unwrap_or(serde_json::Value::Null),
+            detections: serde_json::from_str(&row.detections)
+                .unwrap_or_else(|_| serde_json::json!([])),
+            events: serde_json::from_str(&row.events).unwrap_or_else(|_| serde_json::json!([])),
+            created_at: chrono::DateTime::from_timestamp(row.created_at.unix_timestamp(), 0)
+                .unwrap_or_else(chrono::Utc::now),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[html_sql("sql/vision.html")]
+pub async fn vision_node_upsert(
+    rb: &dyn rbatis::Executor,
+    node_id: &str,
+    base_url: &str,
+    task_token_enc: &str,
+    addr: &str,
+    capacity: i32,
+    version: &str,
+    engines: &str,
+    models: &str,
+    capabilities: &str,
+) -> rbatis::Result<Vec<VisionNodeRow>> {
+    impled!()
+}
+
+#[html_sql("sql/vision.html")]
+pub async fn vision_node_heartbeat(
+    rb: &dyn rbatis::Executor,
+    node_id: &str,
+) -> rbatis::Result<rbatis::rbdc::ExecResult> {
+    impled!()
+}
+
+#[html_sql("sql/vision.html")]
+pub async fn vision_node_list(rb: &dyn rbatis::Executor) -> rbatis::Result<Vec<VisionNodeRow>> {
+    impled!()
+}
+
+#[allow(clippy::too_many_arguments)]
+#[html_sql("sql/vision.html")]
+pub async fn vision_analysis_insert(
+    rb: &dyn rbatis::Executor,
+    task_id: &str,
+    node_id: &str,
+    device_tag: &str,
+    channel_tag: &str,
+    kind: &str,
+    ts: RbatisDateTime,
+    metrics: &str,
+    detections: &str,
+    events: &str,
+) -> rbatis::Result<Vec<VisionAnalysisRow>> {
+    impled!()
+}
+
+#[allow(clippy::too_many_arguments)]
+#[html_sql("sql/vision.html")]
+pub async fn vision_analysis_select_filtered(
+    rb: &dyn rbatis::Executor,
+    task_id: Option<&str>,
+    device_tag: Option<&str>,
+    channel_tag: Option<&str>,
+    start_time: Option<RbatisDateTime>,
+    end_time: Option<RbatisDateTime>,
+    limit: i64,
+    offset: i64,
+) -> rbatis::Result<Vec<VisionAnalysisRow>> {
     impled!()
 }

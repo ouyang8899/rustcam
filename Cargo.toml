@@ -8,6 +8,8 @@ members = [
     "crates/rustcam-drone-service",
     "crates/rustcam-drone-adapter",
     "crates/rustcam-drone-sim",
+    "crates/rustcam-vision-core",
+    "crates/rustcam-vision-server",
 ]
 
 [workspace.package]
@@ -97,6 +99,13 @@ mavlink = { version = "0.21", default-features = false, features = [
     "dialect-common",
     "dialect-ardupilotmega",
 ] }
+
+# vision service: OpenCV is pulled in only by the rustcam-vision-server feature
+opencv = "0.102.0"
+
+# vision service: ONNX Runtime is pulled in only by the rustcam-vision-server feature.
+# The runtime library is loaded at runtime (ORT_DYLIB_PATH or next to the executable).
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-31"] }
 
 [profile.dev]
 opt-level = 0

@@ -11,6 +11,19 @@ pub const DRONE_CAMERA_SCHEMA: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS idx_drone_camera_drone_tag ON drone_camera (drone_tag)",
     "CREATE INDEX IF NOT EXISTS idx_drone_camera_camera_tag ON drone_camera (camera_device_tag)",
 ];
+
+/// Idempotent DDL for the two vision tables. Kept in sync with `sql/migrate_vision.sql`.
+pub const VISION_SCHEMA: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS vision_nodes (node_id text PRIMARY KEY, base_url text NOT NULL DEFAULT '', task_token_enc text NOT NULL DEFAULT '', addr text NOT NULL, capacity integer NOT NULL DEFAULT 0, version text NOT NULL DEFAULT '', engines jsonb NOT NULL DEFAULT '[]'::jsonb, models jsonb NOT NULL DEFAULT '[]'::jsonb, capabilities jsonb NOT NULL DEFAULT '[]'::jsonb, state varchar(16) NOT NULL DEFAULT 'online', last_heartbeat timestamptz NOT NULL DEFAULT now(), created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now())",
+    "CREATE TABLE IF NOT EXISTS vision_analyses (id bigserial PRIMARY KEY, task_id varchar(128) NOT NULL, node_id varchar(128) NOT NULL, device_tag varchar(128) NOT NULL DEFAULT '', channel_tag varchar(128) NOT NULL DEFAULT '', kind varchar(16) NOT NULL DEFAULT 'live', ts timestamptz NOT NULL, metrics jsonb NOT NULL DEFAULT '{}'::jsonb, detections jsonb NOT NULL DEFAULT '[]'::jsonb, events jsonb NOT NULL DEFAULT '[]'::jsonb, created_at timestamptz NOT NULL DEFAULT now(), UNIQUE (task_id, ts))",
+    "CREATE INDEX IF NOT EXISTS idx_vision_analyses_device_time ON vision_analyses (device_tag, ts DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_vision_analyses_task_time ON vision_analyses (task_id, ts DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_vision_nodes_state ON vision_nodes (state, last_heartbeat DESC)",
+    "ALTER TABLE vision_nodes ADD COLUMN IF NOT EXISTS base_url text NOT NULL DEFAULT ''",
+    "ALTER TABLE vision_nodes ADD COLUMN IF NOT EXISTS task_token_enc text NOT NULL DEFAULT ''",
+    "DROP INDEX IF EXISTS idx_vision_nodes_tag",
+    "ALTER TABLE vision_nodes DROP COLUMN IF EXISTS tag",
+];
 use crate::common::device_utils::{
     format_cache_key, format_cache_key_opt, stream_key_to_cache_key,
 };
@@ -134,6 +147,11 @@ impl DbRepository {
             }
         }
         for sql in DRONE_CAMERA_SCHEMA {
+            if let Err(e) = self.rb.exec(sql, vec![]).await {
+                tracing::warn!("[DbRepository] ensure_schema warning: {} ({})", e, sql);
+            }
+        }
+        for sql in VISION_SCHEMA {
             if let Err(e) = self.rb.exec(sql, vec![]).await {
                 tracing::warn!("[DbRepository] ensure_schema warning: {} ({})", e, sql);
             }
@@ -3174,6 +3192,111 @@ impl DbRepository {
             .await
             .map_err(|e| AppError::Internal(format!("DB error: {}", e)))?;
         Ok(count as i64)
+    }
+}
+
+impl DbRepository {
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upsert_vision_node(
+        &self,
+        node_id: &str,
+        base_url: &str,
+        task_token_enc: &str,
+        addr: &str,
+        capacity: i32,
+        version: &str,
+        engines: &[String],
+        models: &[String],
+        capabilities: &[String],
+    ) -> Result<crate::domain::vision::VisionNode> {
+        let engines = serde_json::to_string(engines).unwrap_or_else(|_| "[]".into());
+        let models = serde_json::to_string(models).unwrap_or_else(|_| "[]".into());
+        let capabilities = serde_json::to_string(capabilities).unwrap_or_else(|_| "[]".into());
+        let rows = crate::sql_mappers::vision_node_upsert(
+            &self.rb,
+            node_id,
+            base_url,
+            task_token_enc,
+            addr,
+            capacity,
+            version,
+            &engines,
+            &models,
+            &capabilities,
+        )
+        .await
+        .map_err(|e| AppError::Internal(format!("DB error: {}", e)))?;
+        rows.into_iter()
+            .next()
+            .map(Into::into)
+            .ok_or_else(|| AppError::Internal("vision node upsert returned no row".into()))
+    }
+
+    pub async fn heartbeat_vision_node(&self, node_id: &str) -> Result<()> {
+        crate::sql_mappers::vision_node_heartbeat(&self.rb, node_id)
+            .await
+            .map_err(|e| AppError::Internal(format!("DB error: {}", e)))?;
+        Ok(())
+    }
+
+    pub async fn list_vision_nodes(&self) -> Result<Vec<crate::domain::vision::VisionNode>> {
+        let rows = crate::sql_mappers::vision_node_list(&self.rb)
+            .await
+            .map_err(|e| AppError::Internal(format!("DB error: {}", e)))?;
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    pub async fn save_vision_analysis(
+        &self,
+        analysis: &crate::domain::vision::VisionAnalysis,
+    ) -> Result<i64> {
+        let ts = RbatisDateTime::from_timestamp_millis(analysis.ts.timestamp_millis());
+        let metrics = analysis.metrics.to_string();
+        let detections = analysis.detections.to_string();
+        let events = analysis.events.to_string();
+        let rows = crate::sql_mappers::vision_analysis_insert(
+            &self.rb,
+            &analysis.task_id,
+            &analysis.node_id,
+            &analysis.device_tag,
+            &analysis.channel_tag,
+            &analysis.kind,
+            ts,
+            &metrics,
+            &detections,
+            &events,
+        )
+        .await
+        .map_err(|e| AppError::Internal(format!("DB error: {}", e)))?;
+        rows.into_iter()
+            .next()
+            .map(|row| row.id)
+            .ok_or_else(|| AppError::Internal("vision analysis insert returned no row".into()))
+    }
+
+    pub async fn list_vision_analyses(
+        &self,
+        query: &crate::domain::vision::AnalysisQuery,
+    ) -> Result<Vec<crate::domain::vision::VisionAnalysis>> {
+        let start = query
+            .start
+            .map(|t| RbatisDateTime::from_timestamp_millis(t.timestamp_millis()));
+        let end = query
+            .end
+            .map(|t| RbatisDateTime::from_timestamp_millis(t.timestamp_millis()));
+        let rows = crate::sql_mappers::vision_analysis_select_filtered(
+            &self.rb,
+            query.task_id.as_deref(),
+            query.device_tag.as_deref(),
+            query.channel_tag.as_deref(),
+            start,
+            end,
+            query.limit,
+            query.offset,
+        )
+        .await
+        .map_err(|e| AppError::Internal(format!("DB error: {}", e)))?;
+        Ok(rows.into_iter().map(Into::into).collect())
     }
 }
 

@@ -1,0 +1,13 @@
+[package]
+name = "rustcam-vision-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "Shared wire contracts for the RustCam vision service"
+
+[dependencies]
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

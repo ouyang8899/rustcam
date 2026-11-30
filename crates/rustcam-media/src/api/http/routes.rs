@@ -489,6 +489,34 @@ fn protected_routes(
             "/api/v1/ws/ticket",
             post(crate::api::websocket::issue_ws_ticket),
         )
+        .merge(
+            Router::new()
+                .route(
+                    "/api/v1/vision/nodes",
+                    get(crate::vision::api::list_nodes_handler),
+                )
+                .route(
+                    "/api/v1/vision/results",
+                    get(crate::vision::api::list_results_handler),
+                )
+                .route(
+                    "/api/v1/vision/servers/{node_id}/health",
+                    get(crate::vision::gateway::health_handler),
+                )
+                .route(
+                    "/api/v1/vision/servers/{node_id}/tasks",
+                    get(crate::vision::gateway::list_tasks_handler)
+                        .post(crate::vision::gateway::create_task_handler),
+                )
+                .route(
+                    "/api/v1/vision/servers/{node_id}/tasks/{task_id}",
+                    delete(crate::vision::gateway::delete_task_handler),
+                )
+                .route_layer(axum::middleware::from_fn_with_state(
+                    Arc::new(state.auth.clone()),
+                    crate::vision::permissions::vision_permission_layer,
+                )),
+        )
         // drone 网关路由：必须在本 router 的 route_layer(jwt_auth_layer) 之前 merge，
         // 否则会绕过 JWT 鉴权。
         .merge(crate::drone_gateway::api::router(
@@ -506,6 +534,7 @@ fn protected_routes(
             crate::auth::middleware::jwt_auth_layer,
         ))
         .layer(axum::Extension(ws_tickets))
+        .layer(axum::Extension(state.app.vision.clone()))
         .with_state(state)
 }
 
@@ -544,10 +573,23 @@ fn public_routes(
             "/ws/audio-talk/{device_id}/{channel_id}",
             get(crate::api::websocket::audio_talk_handler),
         )
+        .route(
+            "/api/v1/vision/ingest",
+            post(crate::vision::api::ingest_handler),
+        )
+        .route(
+            "/api/v1/vision/nodes",
+            post(crate::vision::api::register_node_handler),
+        )
+        .route(
+            "/api/v1/vision/nodes/{node_id}/heartbeat",
+            post(crate::vision::api::heartbeat_handler),
+        )
         // drone WS 不读 Authorization header，用一次性 ticket 鉴权。
         .merge(crate::drone_gateway::ws::router(drone_api, tickets))
         .layer(axum::middleware::from_fn(trace_layer))
         .layer(axum::Extension(ws_tickets))
+        .layer(axum::Extension(state.app.vision.clone()))
         .route("/alarm/{stream_key}", post(alarm_hook_handler))
         .with_state(state)
 }

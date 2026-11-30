@@ -15,6 +15,7 @@ pub mod monitoring;
 pub mod protocol;
 pub mod sql_mappers;
 pub mod transport;
+pub mod vision;
 pub use application::{DeviceService, MediaServerService, SessionService, StreamService};
 pub use auth::auth_db::PostgresAuthRepository;
 pub use auth::{AuthState, CasbinManager, JwtConfig};

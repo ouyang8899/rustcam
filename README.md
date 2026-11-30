@@ -64,6 +64,11 @@
 
 > 架构图源码为 [`public/architecture.mmd`](./public/architecture.mmd)（Mermaid），修改后执行 `node public/render-architecture.mjs` 可重新生成 PNG。
 
+### 视觉分析
+
+- 视觉节点以唯一节点标识注册，平台按该标识转发健康检查与任务，节点列表与前端选择统一使用该标识。
+- 分析引擎按任务选用、彼此独立：默认引擎同时提供画面质量指标与目标识别能力（识别需配套模型资源），也可仅启用画面质量指标分析。
+
 ## 移动眼（Mobile Eye）
 
 > **固定摄像机看住该看的，移动眼盯住会变的。**
@@ -225,6 +230,8 @@ reconnect_max_secs = 30
 **媒体服务器管理**
 
 ![媒体服务器管理](./screenshot/2026-10-29/媒体服务器.png)
+
+- 视觉检测：侧栏「视觉检测」分组提供服务器状态、任务管理、分析记录与视觉告警；节点按唯一标识注册，前端经平台转发访问已注册节点。
 
 **报警记录**
 
@@ -432,6 +439,8 @@ curl -s "http://127.0.0.1:8081/api/v1/devices?limit=20" \
 | **传输** | TCP Server | ✅ 完成 | TCP传输模式 |
 | **传输** | UDP Server | ✅ 完成 | UDP传输模式 |
 | **传输** | TLS/SSL | 🔄 部分 | 客户端（ONVIF 设备侧、桌面端）支持 https/wss；服务端未内置 TLS 监听，需前置反代终止 |
+| **视觉分析** | 节点注册与转发 | ✅ 完成 | 以唯一节点标识注册，平台按标识转发健康检查与任务 |
+| **视觉分析** | 分析引擎 | ✅ 完成 | 默认引擎提供画面指标与目标识别能力，亦可仅启用画面指标分析 |
 
 ## 项目结构
 
@@ -445,6 +454,7 @@ RUSTCAM/
 │   ├── rustcam-drone-adapter/  # 机载适配：飞控桥接与注册
 │   ├── rustcam-drone-sim/      # MAVLink 机体模拟器（测试/演示）
 │   ├── rustcam-drone-proto/    # 移动视点 gRPC 契约
+│   ├── rustcam-vision-server/  # 视觉分析服务（画面指标 + 可插拔引擎/取帧源）
 │   └── rustcam-drone-core/     # 共享类型与常量
 ├── frontend/                   # Vue 前端
 │   └── src/

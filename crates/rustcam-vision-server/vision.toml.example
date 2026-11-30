@@ -1,0 +1,49 @@
+listen_addr = "0.0.0.0:50061"
+token = "change-me"
+node_id = ""
+# base_url is derived from advertise_addr when empty
+base_url = ""
+# 任务 API 专用 token；为空时沿用 token
+task_token = ""
+register_url = "http://127.0.0.1:8081/api/v1/vision/nodes"
+report_url = "http://127.0.0.1:8081/api/v1/vision/ingest"
+report_interval_secs = 10
+heartbeat_interval_secs = 10
+max_concurrent_tasks = 4
+max_width = 1280
+rtsp_transport = "tcp"
+event_suppress_secs = 60
+source = "opencv"
+default_engine = "ort"
+
+# [[engines]]
+# id = "opencv_onnx"
+# kind = "opencv_onnx"
+# enabled = true
+
+# [[engines]]
+# id = "noop"
+# kind = "noop"
+# enabled = false
+
+# YOLO detection engine; requires configured [[models]].
+# Place onnxruntime.dll next to the executable or set ORT_DYLIB_PATH.
+#
+# [[engines]]
+# id = "ort"
+# kind = "ort"
+# enabled = true
+#
+# [[models]]
+# id = "yolo11n"
+# path = "models/yolo11n.onnx"
+# labels = "models/coco.names"
+# input_size = [640, 640]
+# confidence = 0.25
+# iou = 0.45
+
+[thresholds]
+sharpness_min = 20.0
+black_white_saturation_var = 5.0
+freeze_diff_max = 0.5
+motion_alert = 0.08

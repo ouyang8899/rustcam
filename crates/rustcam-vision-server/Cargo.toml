@@ -1,0 +1,49 @@
+[package]
+name = "rustcam-vision-server"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "RustCam vision analysis service"
+
+[lib]
+name = "rustcam_vision_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rustcam-vision-server"
+path = "src/main.rs"
+
+[features]
+default = ["engine-noop", "source-test", "engine-ort"]
+engine-noop = []
+engine-opencv = ["dep:opencv"]
+engine-onnx = ["engine-opencv"]
+engine-ort = ["dep:ort", "engine-opencv"]
+source-test = []
+source-opencv = ["dep:opencv"]
+
+[dependencies]
+rustcam-vision-core = { path = "../rustcam-vision-core" }
+tokio = { workspace = true }
+axum = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+reqwest = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+tracing-appender = { workspace = true }
+tracing-log = { workspace = true }
+anyhow = { workspace = true }
+config = { workspace = true }
+dashmap = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true }
+tokio-util = { workspace = true }
+opencv = { workspace = true, optional = true }
+ort = { workspace = true, optional = true }
+async-trait = { workspace = true }
+
+[dev-dependencies]
+tokio-test = { workspace = true }
+tower = { workspace = true, features = ["util"] }

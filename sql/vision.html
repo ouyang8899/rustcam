@@ -1,0 +1,85 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="vision">
+
+<insert id="vision_node_upsert">
+INSERT INTO vision_nodes (
+    node_id, base_url, task_token_enc, addr, capacity, version, engines, models, capabilities, state,
+    last_heartbeat, updated_at
+) VALUES (
+    #{node_id}, #{base_url}, #{task_token_enc}, #{addr}, #{capacity}, #{version},
+    CAST(#{engines} AS jsonb), CAST(#{models} AS jsonb), CAST(#{capabilities} AS jsonb),
+    'online', now(), now()
+)
+ON CONFLICT (node_id) DO UPDATE SET
+    base_url = EXCLUDED.base_url,
+    task_token_enc = EXCLUDED.task_token_enc,
+    addr = EXCLUDED.addr,
+    capacity = EXCLUDED.capacity,
+    version = EXCLUDED.version,
+    engines = EXCLUDED.engines,
+    models = EXCLUDED.models,
+    capabilities = EXCLUDED.capabilities,
+    state = 'online',
+    last_heartbeat = now(),
+    updated_at = now()
+RETURNING node_id, base_url, task_token_enc, addr, capacity, version,
+          engines::text AS engines, models::text AS models, capabilities::text AS capabilities,
+          state, last_heartbeat, created_at, updated_at
+</insert>
+
+<update id="vision_node_heartbeat">
+UPDATE vision_nodes
+SET state = 'online', last_heartbeat = now(), updated_at = now()
+WHERE node_id = #{node_id}
+</update>
+
+<select id="vision_node_list">
+SELECT node_id, base_url, task_token_enc, addr, capacity, version,
+       engines::text AS engines, models::text AS models, capabilities::text AS capabilities,
+       state, last_heartbeat, created_at, updated_at
+FROM vision_nodes
+ORDER BY node_id
+</select>
+
+<insert id="vision_analysis_insert">
+INSERT INTO vision_analyses (
+    task_id, node_id, device_tag, channel_tag, kind, ts, metrics, detections, events
+) VALUES (
+    #{task_id}, #{node_id}, #{device_tag}, #{channel_tag}, #{kind}, #{ts},
+    CAST(#{metrics} AS jsonb), CAST(#{detections} AS jsonb), CAST(#{events} AS jsonb)
+)
+ON CONFLICT (task_id, ts) DO UPDATE SET task_id = EXCLUDED.task_id
+RETURNING id, task_id, node_id, device_tag, channel_tag, kind, ts,
+          metrics::text AS metrics, detections::text AS detections, events::text AS events,
+          created_at
+</insert>
+
+<!-- rbatis <where> only strips lowercase "and", so lowercase is required here. -->
+<select id="vision_analysis_select_filtered">
+SELECT id, task_id, node_id, device_tag, channel_tag, kind, ts,
+       metrics::text AS metrics, detections::text AS detections, events::text AS events,
+       created_at
+FROM vision_analyses
+<where>
+<if test="task_id != null">
+and task_id = #{task_id}
+</if>
+<if test="device_tag != null">
+and device_tag = #{device_tag}
+</if>
+<if test="channel_tag != null">
+and channel_tag = #{channel_tag}
+</if>
+<if test="start_time != null">
+and ts &gt;= #{start_time}
+</if>
+<if test="end_time != null">
+and ts &lt;= #{end_time}
+</if>
+</where>
+ORDER BY ts DESC
+LIMIT #{limit} OFFSET #{offset}
+</select>
+
+</mapper>

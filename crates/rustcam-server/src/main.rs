@@ -135,6 +135,19 @@ async fn main() -> anyhow::Result<()> {
     if let Some(drone) = drone {
         app_state = app_state.with_drone(drone);
     }
+    let vision_config = std::sync::Arc::new(registry.infra.config().vision.clone());
+    let vision_state = std::sync::Arc::new(rustcam_media::vision::VisionState {
+        store: std::sync::Arc::new(rustcam_media::vision::store_db::DbVisionStore::new(
+            registry.infra.db.clone(),
+            vision_config.clone(),
+        )),
+        alarms: registry.infra.db.clone(),
+        config: vision_config,
+        devices: registry.infra.db.devices_cache.clone(),
+        ws: Some(registry.infra.ws_broadcaster.clone()),
+        http_client: Default::default(),
+    });
+    app_state = app_state.with_vision(vision_state);
     let app = create_router(app_state, auth_state);
 
     let http_addr = format!(

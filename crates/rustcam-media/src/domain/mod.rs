@@ -17,6 +17,7 @@ pub mod stream;
 pub mod traits;
 pub mod user;
 pub mod video_tour;
+pub mod vision;
 
 pub use traits::*;
 
