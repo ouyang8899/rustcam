@@ -6,6 +6,8 @@
 
 在固定点位之外，平台正把监控域扩展到**会动的视点**——**移动眼**：无人机等移动视频源接入同一套录像、告警与证据链，让"需要时再飞过去看"成为监控体系的常规能力（建设中，详见下文）。
 
+平台同时提供**视觉分析**能力：视觉节点按唯一标识注册，画面质量指标与目标识别结果统一上报，形成分析记录与视觉告警。
+
 ## 仓库地址
 
 | 平台 | 地址 |
@@ -27,6 +29,7 @@
 | 电子地图 | MapLibre GL JS 地图、设备标记聚合、状态筛选、设备加载 |
 | 用户权限 | JWT 认证、RBAC 权限控制（角色 / 权限 / 角色继承，策略存数据库） |
 | 移动眼 | 无人机等移动视频源接入，与固定摄像机共用同一套录像、告警与证据链（建设中） |
+| 视觉分析 | 节点注册与任务转发、画面质量指标与目标识别、分析记录与视觉告警 |
 
 ## 技术栈
 
@@ -372,7 +375,7 @@ curl -s "http://127.0.0.1:8081/api/v1/devices?limit=20" \
 
 ### 接口分组速览
 
-**受保护路由（102 条，需携带 JWT）**
+**受保护路由（108 条，需携带 JWT）**
 
 | 分组 | 端点数 | 主要端点 |
 |------|:------:|----------|
@@ -395,8 +398,9 @@ curl -s "http://127.0.0.1:8081/api/v1/devices?limit=20" \
 | 仪表盘 / 缓存管理 | 2 | `GET /dashboard`、`POST /admin/reload-cache` |
 | GB28181 参考数据 | 1 | `GET /gb28181/ref-data` |
 | 当前用户 | 1 | `GET /auth/me` |
+| 视觉分析 | 6 | `GET /vision/nodes`、`GET /vision/results`、`GET/POST /vision/servers/{node_id}/tasks` |
 
-**公开路由（14 条，无需认证）**
+**公开路由（17 条，无需认证）**
 
 | 分组 | 端点数 | 路径 |
 |------|:------:|------|
@@ -407,6 +411,7 @@ curl -s "http://127.0.0.1:8081/api/v1/devices?limit=20" \
 | 媒体服务器 Hook | 3 | `/hook`、`/hook/{event_name}`、`/hook/{server_type}/{event_name}` |
 | 外部告警上报 | 1 | `POST /alarm/{stream_key}` |
 | WebSocket | 2 | `/ws`（事件推送）、`/ws/audio-talk/{device_tag}/{channel_id}`（语音对讲） |
+| 视觉分析接入 | 3 | `POST /vision/ingest`、`POST /vision/nodes`、`POST /vision/nodes/{node_id}/heartbeat` |
 
 ## 模块进度
 
@@ -486,6 +491,7 @@ RUSTCAM/
 | Node.js | 18+ (前端构建) |
 | ZLMediaKit | 任意近期版本（推流 / 拉流 / 转推必需，配置模板见 `conf/config.ini`） |
 | Qt + CMake | Qt 5.15.2（推荐）/ Qt 6.2+、CMake 3.16+、Visual Studio 2019（仅桌面客户端） |
+| 视觉分析服务 | 可选独立进程；启用目标识别需配套模型资源 |
 
 ### 配置文件
 
@@ -603,6 +609,15 @@ cargo run -p rustcam-drone-adapter
 > 主服务需通过 `config.toml` 的 `[drone].service_addr` 指向控制面；控制面未启动时主服务仍可正常启动，
 > 仅 `/api/v1/drone/*` 返回 503（`drone-service 未配置`）。
 
+视觉分析（可选，独立进程）：
+
+```bash
+# 读取工作目录的视觉服务配置，向平台注册并接收任务转发
+cargo run -p rustcam-vision-server
+```
+
+> 未配置模型时使用画面质量指标分析；配置模型后由默认引擎同时提供指标与目标识别。
+
 ### TLS/HTTPS 部署
 
 平台后端**不内置 TLS 监听**：`config.toml` 里的 `tls_enabled` / `tls_cert` / `tls_key` 目前只是预留字段，
@@ -697,6 +712,7 @@ Redis 写 `redis://redis:6379`。
 - [x] 真实 MAVLink 飞控接入（PX4 / ArduPilot，遥测 + 指令 + ACK）
 - [x] 移动眼前端视图 (2D 地图 + 3D 姿态)
 - [x] 控制权仲裁、指令状态机、围栏风控
+- [x] 视觉分析（节点注册与转发、画面指标与目标识别）
 
 ## 贡献指南
 
