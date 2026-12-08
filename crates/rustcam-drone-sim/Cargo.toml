@@ -5,12 +5,19 @@ edition = "2021"
 authors = ["RustCam Team"]
 description = "Lightweight MAVLink vehicle simulator for RustCam mobile-eye development"
 
+[lib]
+name = "rustcam_drone_sim"
+path = "src/lib.rs"
+
 [[bin]]
 name = "rustcam-drone-sim"
 path = "src/main.rs"
 
 [dependencies]
+rustcam-drone-fc = { path = "../rustcam-drone-fc" }
 mavlink = { workspace = true }
+serde = { workspace = true }
+toml = { workspace = true }
 tokio = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }

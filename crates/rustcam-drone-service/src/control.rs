@@ -30,6 +30,8 @@ pub struct LeaseOutcome {
     pub reason: String,
     /// 抢占成功时为被抢占者（规则 §6.7）。
     pub preempted: String,
+    /// 是否创建了交接请求（申请被拒并转交协商时为真）。
+    pub pending: bool,
 }
 
 fn now_ms() -> i64 {
@@ -134,6 +136,7 @@ pub async fn get(state: &DroneState, drone_tag: &str, control_type: &str) -> Opt
                     holder: lease.holder,
                     priority: lease.priority,
                     expire_at_ms: lease.expire_at_ms,
+                    allow_takeover: lease.allow_takeover,
                 };
                 cache_lease(state, record.clone());
                 return Some(record);
@@ -151,7 +154,66 @@ pub async fn get(state: &DroneState, drone_tag: &str, control_type: &str) -> Opt
     cached_lease(state, drone_tag, &control_type)
 }
 
-/// 申请控制权：**只在无人持有或已过期时成功，不抢占**（规则 §6.7）。
+/// 待应答的交接请求。
+#[derive(Debug, Clone)]
+pub struct PendingTakeover {
+    pub requester: String,
+    pub requested_at_ms: i64,
+    pub expires_at_ms: i64,
+    pub allow_takeover: bool,
+}
+
+/// 读取当前待应答的交接请求；无或已过期时返回 None。
+pub async fn get_pending(
+    state: &DroneState,
+    drone_tag: &str,
+    control_type: &str,
+) -> Option<PendingTakeover> {
+    let control_type = normalize_type(control_type);
+    let k = key(drone_tag, &control_type);
+    let now = now_ms();
+    if let Some(redis) = state.redis.clone() {
+        if let Ok(Some(lease)) = state.scripts.read(&redis, &k).await {
+            if lease.pending_requester.is_empty() || lease.pending_expires_at_ms <= now {
+                return None;
+            }
+            return Some(PendingTakeover {
+                requester: lease.pending_requester,
+                requested_at_ms: 0,
+                expires_at_ms: lease.pending_expires_at_ms,
+                allow_takeover: lease.pending_allow_takeover,
+            });
+        }
+    }
+    state.pending.get(&k).and_then(|p| {
+        if p.expires_at_ms > now {
+            Some(PendingTakeover {
+                requester: p.requester.clone(),
+                requested_at_ms: 0,
+                expires_at_ms: p.expires_at_ms,
+                allow_takeover: p.allow_takeover,
+            })
+        } else {
+            None
+        }
+    })
+}
+
+/// 设备层是否仍被本平台独占。
+///
+/// 与平台层租约**无关**：这是链路层的事实，由外部 GCS 检测驱动。
+/// 检测到外部 GCS（或该设备从未上线）时为 false。
+pub fn device_exclusive(state: &DroneState, drone_tag: &str) -> bool {
+    state
+        .devices
+        .get(drone_tag)
+        .map(|d| d.device_exclusive)
+        .unwrap_or(false)
+}
+
+///
+/// 无人持有或已过期时授予；持有者允许自动接管时直接授予并转移；
+/// 持有者禁止接管时拒绝并创建交接请求，转入协商。
 pub async fn acquire(
     state: &DroneState,
     drone_tag: &str,
@@ -159,6 +221,7 @@ pub async fn acquire(
     operator: &str,
     priority: i32,
     lease_seconds: i32,
+    allow_takeover: bool,
 ) -> Result<LeaseOutcome, String> {
     if drone_tag.trim().is_empty() {
         return Err("drone_tag is required".into());
@@ -172,25 +235,42 @@ pub async fn acquire(
     let k = key(drone_tag, &control_type);
     let now = now_ms();
     let lease_ms = lease_secs(lease_seconds, state.config.default_lease_sec) * 1000;
+    let pending_ttl_ms = (state.config.takeover_timeout_sec.clamp(3, 60) as i64) * 1000;
 
     if let Some(redis) = state.redis.clone() {
         match state
             .scripts
-            .acquire(&redis, &k, operator, priority, now, lease_ms)
+            .acquire(
+                &redis,
+                &k,
+                operator,
+                priority,
+                now,
+                lease_ms,
+                allow_takeover,
+                pending_ttl_ms,
+            )
             .await
         {
             Ok(result) => {
                 if result.granted {
+                    let transferred = !result.other.is_empty();
                     let lease = LeaseRecord {
                         drone_tag: drone_tag.to_string(),
                         control_type: control_type.clone(),
                         holder: operator.to_string(),
                         priority,
                         expire_at_ms: now + lease_ms,
+                        allow_takeover,
                     };
                     cache_lease(state, lease.clone());
                     state
-                        .write_audit(audit_record(&lease, "acquire", "granted", ""))
+                        .write_audit(audit_record(
+                            &lease,
+                            "acquire",
+                            "granted",
+                            if transferred { "transferred" } else { "" },
+                        ))
                         .await;
                     state.metrics_inc_labeled(
                         names::CONTROL_ACQUIRE_TOTAL,
@@ -202,7 +282,25 @@ pub async fn acquire(
                         lease,
                         granted: true,
                         reason: "acquired".into(),
+                        preempted: result.other,
+                        pending: false,
+                    });
+                }
+                if result.pending {
+                    state.metrics_inc_labeled(
+                        names::CONTROL_ACQUIRE_TOTAL,
+                        &[("result", "pending")],
+                    );
+                    let lease = read_lease_cache(state, &k, result.other.clone(), priority, now);
+                    return Ok(LeaseOutcome {
+                        lease,
+                        granted: false,
+                        reason: format!(
+                            "控制权由 `{}` 持有且禁止自动接管，已转交协商",
+                            result.other
+                        ),
                         preempted: String::new(),
+                        pending: true,
                     });
                 }
                 state.metrics_inc_labeled(names::CONTROL_ACQUIRE_TOTAL, &[("result", "denied")]);
@@ -212,6 +310,7 @@ pub async fn acquire(
                     granted: false,
                     reason: format!("控制权由 `{}` 持有", result.other),
                     preempted: String::new(),
+                    pending: false,
                 });
             }
             Err(e) => {
@@ -227,6 +326,8 @@ pub async fn acquire(
         operator,
         priority,
         lease_ms,
+        allow_takeover,
+        pending_ttl_ms,
     )
     .await
 }
@@ -239,20 +340,78 @@ async fn acquire_local(
     operator: &str,
     priority: i32,
     lease_ms: i64,
+    allow_takeover: bool,
+    pending_ttl_ms: i64,
 ) -> Result<LeaseOutcome, String> {
     // 临界区：读-判断-写一次完成，避免并发申请同时成功。
     let (outcome, audit) = {
         let _guard = state.lease_lock.lock().unwrap_or_else(|e| e.into_inner());
         let now = now_ms();
+        let k = key(drone_tag, control_type);
 
         if let Some(existing) = cached_lease(state, drone_tag, control_type) {
             if existing.expire_at_ms > now {
-                state.metrics_inc_labeled(names::CONTROL_ACQUIRE_TOTAL, &[("result", "denied")]);
+                if existing.allow_takeover {
+                    // 允许自动接管：直接授予并转移
+                    let mut lease = existing.clone();
+                    lease.holder = operator.to_string();
+                    lease.priority = priority;
+                    lease.expire_at_ms = now + lease_ms;
+                    lease.allow_takeover = allow_takeover;
+                    cache_lease(state, lease.clone());
+                    state.pending.remove(&k);
+                    let audit = audit_record(&lease, "acquire", "granted", "transferred");
+                    state.push_audit(audit.clone());
+                    state.metrics_inc_labeled(
+                        names::CONTROL_ACQUIRE_TOTAL,
+                        &[("result", "granted")],
+                    );
+                    broadcast(state, &lease, "acquired");
+                    state.persist();
+                    return Ok(LeaseOutcome {
+                        lease,
+                        granted: true,
+                        reason: "acquired".into(),
+                        preempted: existing.holder,
+                        pending: false,
+                    });
+                }
+                // 禁止自动接管：拒绝并转交协商
+                let has_live_pending = state
+                    .pending
+                    .get(&k)
+                    .map(|p| p.expires_at_ms > now)
+                    .unwrap_or(false);
+                if has_live_pending {
+                    state
+                        .metrics_inc_labeled(names::CONTROL_ACQUIRE_TOTAL, &[("result", "denied")]);
+                    return Ok(LeaseOutcome {
+                        lease: existing.clone(),
+                        granted: false,
+                        reason: format!("控制权由 `{}` 持有且禁止自动接管", existing.holder),
+                        preempted: String::new(),
+                        pending: false,
+                    });
+                }
+                state.pending.insert(
+                    k.clone(),
+                    crate::state::PendingTakeover {
+                        requester: operator.to_string(),
+                        priority,
+                        expires_at_ms: now + pending_ttl_ms,
+                        allow_takeover,
+                    },
+                );
+                state.metrics_inc_labeled(names::CONTROL_ACQUIRE_TOTAL, &[("result", "pending")]);
                 return Ok(LeaseOutcome {
                     lease: existing.clone(),
                     granted: false,
-                    reason: format!("控制权由 `{}` 持有", existing.holder),
+                    reason: format!(
+                        "控制权由 `{}` 持有且禁止自动接管，已转交协商",
+                        existing.holder
+                    ),
                     preempted: String::new(),
+                    pending: true,
                 });
             }
         }
@@ -263,8 +422,10 @@ async fn acquire_local(
             holder: operator.to_string(),
             priority,
             expire_at_ms: now + lease_ms,
+            allow_takeover,
         };
         cache_lease(state, lease.clone());
+        state.pending.remove(&k);
         let audit = audit_record(&lease, "acquire", "granted", "");
         state.push_audit(audit.clone());
         state.metrics_inc_labeled(names::CONTROL_ACQUIRE_TOTAL, &[("result", "granted")]);
@@ -276,6 +437,7 @@ async fn acquire_local(
                 granted: true,
                 reason: "acquired".into(),
                 preempted: String::new(),
+                pending: false,
             },
             audit,
         )
@@ -310,7 +472,7 @@ pub async fn preempt(
     if let Some(redis) = state.redis.clone() {
         match state
             .scripts
-            .preempt(&redis, &k, operator, priority, now, lease_ms)
+            .preempt(&redis, &k, operator, priority, now, lease_ms, true)
             .await
         {
             Ok(result) => {
@@ -321,8 +483,10 @@ pub async fn preempt(
                         holder: operator.to_string(),
                         priority,
                         expire_at_ms: now + lease_ms,
+                        allow_takeover: true,
                     };
                     cache_lease(state, lease.clone());
+                    state.pending.remove(&k);
                     state
                         .write_audit(audit_record(
                             &lease,
@@ -343,6 +507,7 @@ pub async fn preempt(
                         granted: true,
                         reason: "preempted".into(),
                         preempted: result.other,
+                        pending: false,
                     });
                 }
                 state.metrics_inc_labeled(names::CONTROL_ACQUIRE_TOTAL, &[("result", "denied")]);
@@ -352,6 +517,7 @@ pub async fn preempt(
                     granted: false,
                     reason: format!("优先级不足：控制权由 `{}` 持有", result.other),
                     preempted: String::new(),
+                    pending: false,
                 });
             }
             Err(e) => {
@@ -391,6 +557,7 @@ async fn preempt_local(
                     granted: false,
                     reason: format!("优先级不足：控制权由 `{}` 持有", existing.holder),
                     preempted: String::new(),
+                    pending: false,
                 });
             }
             let mut lease = existing.clone();
@@ -398,6 +565,8 @@ async fn preempt_local(
             lease.priority = priority;
             lease.expire_at_ms = now + lease_ms;
             cache_lease(state, lease.clone());
+            // 抢占后清除残留交接请求，避免下次释放把控制权错误地交给已被抢占者
+            state.pending.remove(&key(drone_tag, control_type));
             let audit = audit_record(&lease, "preempt", "granted", "higher priority");
             state.push_audit(audit.clone());
             state.metrics_inc_labeled(names::CONTROL_ACQUIRE_TOTAL, &[("result", "preempted")]);
@@ -411,6 +580,7 @@ async fn preempt_local(
                     granted: true,
                     reason: "preempted".into(),
                     preempted,
+                    pending: false,
                 },
                 audit,
             )
@@ -421,8 +591,10 @@ async fn preempt_local(
                 holder: operator.to_string(),
                 priority,
                 expire_at_ms: now + lease_ms,
+                allow_takeover: true,
             };
             cache_lease(state, lease.clone());
+            state.pending.remove(&key(drone_tag, control_type));
             let audit = audit_record(&lease, "acquire", "granted", "");
             state.push_audit(audit.clone());
             state.metrics_inc_labeled(names::CONTROL_ACQUIRE_TOTAL, &[("result", "granted")]);
@@ -434,6 +606,7 @@ async fn preempt_local(
                     granted: true,
                     reason: "acquired".into(),
                     preempted: String::new(),
+                    pending: false,
                 },
                 audit,
             )
@@ -464,6 +637,7 @@ pub async fn release(
                 holder: String::new(),
                 priority: 0,
                 expire_at_ms: 0,
+                allow_takeover: true,
             })
         }
     };
@@ -475,10 +649,67 @@ pub async fn release(
         ));
     }
 
+    let now = now_ms();
+    let lease_ms = state.config.default_lease_sec as i64 * 1000;
+
     if let Some(redis) = state.redis.clone() {
-        match state.scripts.release(&redis, &k, operator, force).await {
-            Ok(true) => {}
-            Ok(false) => {
+        match state
+            .scripts
+            .release(&redis, &k, operator, now, lease_ms, force)
+            .await
+        {
+            Ok(result) if result.released => {
+                state.pending.remove(&k);
+                if !result.inherited_by.is_empty() {
+                    let lease = state
+                        .scripts
+                        .read(&redis, &k)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|l| LeaseRecord {
+                            drone_tag: drone_tag.to_string(),
+                            control_type: control_type.clone(),
+                            holder: l.holder,
+                            priority: l.priority,
+                            expire_at_ms: l.expire_at_ms,
+                            allow_takeover: l.allow_takeover,
+                        })
+                        .unwrap_or(LeaseRecord {
+                            drone_tag: drone_tag.to_string(),
+                            control_type: control_type.clone(),
+                            holder: result.inherited_by.clone(),
+                            priority: 0,
+                            expire_at_ms: now + lease_ms,
+                            allow_takeover: true,
+                        });
+                    cache_lease(state, lease.clone());
+                    state
+                        .write_audit(audit_record(
+                            &lease,
+                            "takeover",
+                            "inherited",
+                            "control passed to pending requester",
+                        ))
+                        .await;
+                    broadcast(state, &lease, "inherited");
+                    state.persist();
+                    return Ok(lease);
+                }
+                state.leases.remove(&k);
+                state
+                    .write_audit(audit_record(
+                        &existing,
+                        if force { "force_release" } else { "release" },
+                        "released",
+                        if force { "force" } else { "" },
+                    ))
+                    .await;
+                broadcast(state, &existing, "released");
+                state.persist();
+                return Ok(existing);
+            }
+            Ok(_) => {
                 return Err(format!(
                     "控制权由 `{}` 持有，不能由 `{operator}` 释放",
                     existing.holder
@@ -488,31 +719,233 @@ pub async fn release(
                 tracing::warn!(error = %e, "[Control] redis release failed, degrading to local lock");
             }
         }
-    } else if !force {
+    }
+
+    // 本地降级路径：进程内交接协商。
+    let (outcome, audit) = {
         let _guard = state.lease_lock.lock().unwrap_or_else(|e| e.into_inner());
         let still_held = cached_lease(state, drone_tag, &control_type)
             .map(|l| l.holder == operator)
             .unwrap_or(false);
-        if !still_held {
+        if !force && !still_held {
             return Err(format!(
                 "控制权由 `{}` 持有，不能由 `{operator}` 释放",
                 existing.holder
             ));
         }
+        let pending = state
+            .pending
+            .remove(&k)
+            .map(|(_, p)| p)
+            .filter(|p| p.expires_at_ms > now);
+        if let Some(p) = pending {
+            let lease = LeaseRecord {
+                drone_tag: drone_tag.to_string(),
+                control_type: control_type.clone(),
+                holder: p.requester.clone(),
+                priority: p.priority,
+                expire_at_ms: now + lease_ms,
+                allow_takeover: p.allow_takeover,
+            };
+            cache_lease(state, lease.clone());
+            let audit = audit_record(
+                &lease,
+                "takeover",
+                "inherited",
+                "control passed to pending requester",
+            );
+            state.push_audit(audit.clone());
+            broadcast(state, &lease, "inherited");
+            state.persist();
+            (lease, audit)
+        } else {
+            state.leases.remove(&k);
+            let audit = audit_record(
+                &existing,
+                if force { "force_release" } else { "release" },
+                "released",
+                if force { "force" } else { "" },
+            );
+            state.push_audit(audit.clone());
+            broadcast(state, &existing, "released");
+            state.persist();
+            (existing.clone(), audit)
+        }
+    };
+    state.flush_audit_pg(&audit).await;
+    Ok(outcome)
+}
+
+/// 持有者应答交接请求：`yield` 让出控制权，`reject` 维持原状。
+///
+/// 仅当前持有人可应答；无待应答请求或请求已过期时返回未授予。
+pub async fn respond_takeover(
+    state: &DroneState,
+    drone_tag: &str,
+    control_type: &str,
+    operator: &str,
+    decision: &str,
+) -> Result<LeaseOutcome, String> {
+    if drone_tag.trim().is_empty() {
+        return Err("drone_tag is required".into());
+    }
+    if operator.trim().is_empty() {
+        return Err("operator is required".into());
+    }
+    if decision != "yield" && decision != "reject" {
+        return Err("decision must be yield or reject".into());
+    }
+    let control_type = normalize_type(control_type);
+    let k = key(drone_tag, &control_type);
+    let now = now_ms();
+    let lease_ms = state.config.default_lease_sec as i64 * 1000;
+
+    if let Some(redis) = state.redis.clone() {
+        match state
+            .scripts
+            .respond_takeover(&redis, &k, operator, decision, now, lease_ms, 0)
+            .await
+        {
+            Ok(result) if result.released => {
+                let lease = state
+                    .scripts
+                    .read(&redis, &k)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|l| LeaseRecord {
+                        drone_tag: drone_tag.to_string(),
+                        control_type: control_type.clone(),
+                        holder: l.holder,
+                        priority: l.priority,
+                        expire_at_ms: l.expire_at_ms,
+                        allow_takeover: l.allow_takeover,
+                    })
+                    .unwrap_or(LeaseRecord {
+                        drone_tag: drone_tag.to_string(),
+                        control_type: control_type.clone(),
+                        holder: result.inherited_by.clone(),
+                        priority: 0,
+                        expire_at_ms: now + lease_ms,
+                        allow_takeover: true,
+                    });
+                cache_lease(state, lease.clone());
+                state.pending.remove(&k);
+                state
+                    .write_audit(audit_record(
+                        &lease,
+                        "takeover",
+                        "yielded",
+                        "handover granted",
+                    ))
+                    .await;
+                broadcast(state, &lease, "yielded");
+                state.persist();
+                return Ok(LeaseOutcome {
+                    lease,
+                    granted: true,
+                    reason: "yielded".into(),
+                    preempted: String::new(),
+                    pending: false,
+                });
+            }
+            Ok(result) => {
+                let lease = read_lease_cache(state, &k, String::new(), 0, now);
+                let _ = &result;
+                state
+                    .write_audit(audit_record(
+                        &lease,
+                        "takeover",
+                        "rejected",
+                        "handover rejected",
+                    ))
+                    .await;
+                return Ok(LeaseOutcome {
+                    lease,
+                    granted: false,
+                    reason: "rejected".into(),
+                    preempted: String::new(),
+                    pending: false,
+                });
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "[Control] redis respond failed, degrading to local lock");
+            }
+        }
     }
 
-    state.leases.remove(&k);
-    state
-        .write_audit(audit_record(
-            &existing,
-            if force { "force_release" } else { "release" },
-            "released",
-            if force { "force" } else { "" },
-        ))
-        .await;
-    broadcast(state, &existing, "released");
-    state.persist();
-    Ok(existing)
+    // 本地降级路径。
+    let (outcome, audit) = {
+        let _guard = state.lease_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let existing =
+            cached_lease(state, drone_tag, &control_type).filter(|l| l.expire_at_ms > now);
+        let Some(existing) = existing else {
+            return Ok(LeaseOutcome {
+                lease: read_lease_cache(state, &k, String::new(), 0, now),
+                granted: false,
+                reason: "no pending takeover".into(),
+                preempted: String::new(),
+                pending: false,
+            });
+        };
+        if existing.holder != operator {
+            return Ok(LeaseOutcome {
+                lease: existing,
+                granted: false,
+                reason: "only the holder may respond".into(),
+                preempted: String::new(),
+                pending: false,
+            });
+        }
+        let pending = state
+            .pending
+            .remove(&k)
+            .map(|(_, p)| p)
+            .filter(|p| p.expires_at_ms > now);
+        match pending {
+            Some(p) if decision == "yield" => {
+                let lease = LeaseRecord {
+                    drone_tag: drone_tag.to_string(),
+                    control_type: control_type.clone(),
+                    holder: p.requester.clone(),
+                    priority: p.priority,
+                    expire_at_ms: now + lease_ms,
+                    allow_takeover: p.allow_takeover,
+                };
+                cache_lease(state, lease.clone());
+                let audit = audit_record(&lease, "takeover", "yielded", "handover granted");
+                state.push_audit(audit.clone());
+                broadcast(state, &lease, "yielded");
+                state.persist();
+                (
+                    LeaseOutcome {
+                        lease,
+                        granted: true,
+                        reason: "yielded".into(),
+                        preempted: String::new(),
+                        pending: false,
+                    },
+                    audit,
+                )
+            }
+            _ => {
+                let audit = audit_record(&existing, "takeover", "rejected", "handover rejected");
+                state.push_audit(audit.clone());
+                (
+                    LeaseOutcome {
+                        lease: existing,
+                        granted: false,
+                        reason: "rejected".into(),
+                        preempted: String::new(),
+                        pending: false,
+                    },
+                    audit,
+                )
+            }
+        }
+    };
+    state.flush_audit_pg(&audit).await;
+    Ok(outcome)
 }
 
 /// 续约：只允许当前持有人（规则 §6.7）。
@@ -543,6 +976,9 @@ pub async fn renew(
                         .map(|l| l.priority)
                         .unwrap_or(0),
                     expire_at_ms: now + lease_ms,
+                    allow_takeover: cached_lease(state, drone_tag, &control_type)
+                        .map(|l| l.allow_takeover)
+                        .unwrap_or(true),
                 };
                 cache_lease(state, lease.clone());
                 state
@@ -556,6 +992,7 @@ pub async fn renew(
                     granted: true,
                     reason: "renewed".into(),
                     preempted: String::new(),
+                    pending: false,
                 });
             }
             Ok(false) => {
@@ -596,6 +1033,7 @@ pub async fn renew(
                 granted: true,
                 reason: "renewed".into(),
                 preempted: String::new(),
+                pending: false,
             },
             audit,
         )
@@ -669,6 +1107,7 @@ fn read_lease_cache(
         holder,
         priority,
         expire_at_ms: now,
+        allow_takeover: true,
     }
 }
 
@@ -697,9 +1136,13 @@ mod tests {
     #[tokio::test]
     async fn first_acquire_wins_and_second_is_denied() {
         let s = state();
-        let a = acquire(&s, "d1", "flight", "alice", 10, 30).await.unwrap();
+        let a = acquire(&s, "d1", "flight", "alice", 10, 30, false)
+            .await
+            .unwrap();
         assert!(a.granted);
-        let b = acquire(&s, "d1", "flight", "bob", 10, 30).await.unwrap();
+        let b = acquire(&s, "d1", "flight", "bob", 10, 30, true)
+            .await
+            .unwrap();
         assert!(!b.granted);
         assert_eq!(b.lease.holder, "alice");
         assert_eq!(s.recent_audits("d1", 10).len(), 1);
@@ -708,7 +1151,9 @@ mod tests {
     #[tokio::test]
     async fn only_holder_can_release_unless_forced() {
         let s = state();
-        acquire(&s, "d1", "flight", "alice", 10, 30).await.unwrap();
+        acquire(&s, "d1", "flight", "alice", 10, 30, true)
+            .await
+            .unwrap();
         assert!(release(&s, "d1", "flight", "bob", false).await.is_err());
         assert!(release(&s, "d1", "flight", "alice", false).await.is_ok());
         assert!(get(&s, "d1", "flight").await.is_none());
@@ -717,7 +1162,9 @@ mod tests {
     #[tokio::test]
     async fn ensure_holder_blocks_other_operator() {
         let s = state();
-        acquire(&s, "d1", "flight", "alice", 10, 30).await.unwrap();
+        acquire(&s, "d1", "flight", "alice", 10, 30, true)
+            .await
+            .unwrap();
         assert!(ensure_holder(&s, "d1", "flight", "alice").await.is_ok());
         assert!(ensure_holder(&s, "d1", "flight", "bob").await.is_err());
     }
@@ -731,6 +1178,7 @@ mod tests {
             holder: "alice".into(),
             priority: 1,
             expire_at_ms: now_ms() - 1,
+            allow_takeover: true,
         };
         s.leases.insert(key("d1", "flight"), lease.clone());
         assert_eq!(reap_expired(&s).await, 1);
@@ -750,14 +1198,18 @@ mod tests {
         assert!(ensure_holder(&s, "d1", "flight", "anyone").await.is_ok());
     }
 
-    // ---------- 规则 §6.7 / §17.2：acquire 不抢占，preempt 才按优先级抢占 ----------
+    // ---------- 规则 §6.7 / §17.2：acquire 不按优先级抢占，preempt 才抢 ----------
 
     #[tokio::test]
     async fn acquire_never_preempts_higher_priority() {
         let s = state();
-        acquire(&s, "d1", "flight", "alice", 10, 30).await.unwrap();
+        acquire(&s, "d1", "flight", "alice", 10, 30, false)
+            .await
+            .unwrap();
 
-        let b = acquire(&s, "d1", "flight", "bob", 20, 30).await.unwrap();
+        let b = acquire(&s, "d1", "flight", "bob", 20, 30, true)
+            .await
+            .unwrap();
 
         assert!(!b.granted, "acquire 不得按优先级抢占");
         assert_eq!(
@@ -770,7 +1222,9 @@ mod tests {
     #[tokio::test]
     async fn preempt_requires_strictly_higher_priority() {
         let s = state();
-        acquire(&s, "d1", "flight", "alice", 10, 30).await.unwrap();
+        acquire(&s, "d1", "flight", "alice", 10, 30, false)
+            .await
+            .unwrap();
 
         let same = preempt(&s, "d1", "flight", "bob", 10, 30).await.unwrap();
         assert!(!same.granted, "同优先级不得抢占");
@@ -787,7 +1241,9 @@ mod tests {
     #[tokio::test]
     async fn renew_only_by_holder() {
         let s = state();
-        acquire(&s, "d1", "flight", "alice", 10, 30).await.unwrap();
+        acquire(&s, "d1", "flight", "alice", 10, 30, true)
+            .await
+            .unwrap();
 
         assert!(
             renew(&s, "d1", "flight", "bob", 30).await.is_err(),
@@ -803,7 +1259,7 @@ mod tests {
         for i in 0..8 {
             let s = s.clone();
             handles.push(tokio::spawn(async move {
-                acquire(&s, "d1", "flight", &format!("op-{i}"), 10, 30).await
+                acquire(&s, "d1", "flight", &format!("op-{i}"), 10, 30, false).await
             }));
         }
 
@@ -821,10 +1277,157 @@ mod tests {
     #[tokio::test]
     async fn lease_key_follows_rule_namespace() {
         let s = state();
-        acquire(&s, "d1", "flight", "alice", 10, 30).await.unwrap();
+        acquire(&s, "d1", "flight", "alice", 10, 30, true)
+            .await
+            .unwrap();
         assert!(
             s.leases.contains_key("control:d1:flight"),
             "控制权键必须为 control:drone_tag:control_type"
         );
+    }
+
+    // ---------- 接管位与交接协商 ----------
+
+    #[tokio::test]
+    async fn allow_takeover_true_transfers_on_second_acquire() {
+        let s = state();
+        acquire(&s, "d1", "flight", "alice", 10, 30, true)
+            .await
+            .unwrap();
+        let b = acquire(&s, "d1", "flight", "bob", 10, 30, true)
+            .await
+            .unwrap();
+        assert!(b.granted, "允许接管时应直接转移");
+        assert_eq!(b.lease.holder, "bob");
+        assert_eq!(b.preempted, "alice");
+    }
+
+    #[tokio::test]
+    async fn allow_takeover_false_rejects_and_creates_pending() {
+        let s = state();
+        acquire(&s, "d1", "flight", "alice", 10, 30, false)
+            .await
+            .unwrap();
+        let b = acquire(&s, "d1", "flight", "bob", 10, 30, true)
+            .await
+            .unwrap();
+        assert!(!b.granted, "禁止接管时不得授予");
+        assert_eq!(b.lease.holder, "alice");
+        assert!(b.pending, "必须创建 pending");
+    }
+
+    #[tokio::test]
+    async fn pending_is_not_duplicated() {
+        let s = state();
+        acquire(&s, "d1", "flight", "alice", 10, 30, false)
+            .await
+            .unwrap();
+        acquire(&s, "d1", "flight", "bob", 10, 30, true)
+            .await
+            .unwrap();
+        let c = acquire(&s, "d1", "flight", "carol", 10, 30, true)
+            .await
+            .unwrap();
+        assert!(!c.granted);
+        assert!(!c.pending, "同一控制权不得重复创建 pending");
+    }
+
+    #[tokio::test]
+    async fn respond_yield_transfers_ownership() {
+        let s = state();
+        acquire(&s, "d1", "flight", "alice", 10, 30, false)
+            .await
+            .unwrap();
+        acquire(&s, "d1", "flight", "bob", 10, 30, true)
+            .await
+            .unwrap();
+        let r = respond_takeover(&s, "d1", "flight", "alice", "yield")
+            .await
+            .unwrap();
+        assert!(r.granted, "让出应转移所有权");
+        assert_eq!(get(&s, "d1", "flight").await.unwrap().holder, "bob");
+    }
+
+    #[tokio::test]
+    async fn respond_reject_keeps_ownership() {
+        let s = state();
+        acquire(&s, "d1", "flight", "alice", 10, 30, false)
+            .await
+            .unwrap();
+        acquire(&s, "d1", "flight", "bob", 10, 30, true)
+            .await
+            .unwrap();
+        let r = respond_takeover(&s, "d1", "flight", "alice", "reject")
+            .await
+            .unwrap();
+        assert!(!r.granted);
+        assert_eq!(get(&s, "d1", "flight").await.unwrap().holder, "alice");
+    }
+
+    #[tokio::test]
+    async fn only_holder_may_respond() {
+        let s = state();
+        acquire(&s, "d1", "flight", "alice", 10, 30, false)
+            .await
+            .unwrap();
+        acquire(&s, "d1", "flight", "bob", 10, 30, true)
+            .await
+            .unwrap();
+        let r = respond_takeover(&s, "d1", "flight", "bob", "yield")
+            .await
+            .unwrap();
+        assert!(!r.granted, "非持有人不得应答");
+        assert_eq!(get(&s, "d1", "flight").await.unwrap().holder, "alice");
+    }
+
+    #[tokio::test]
+    async fn release_hands_control_to_pending_requester() {
+        let s = state();
+        acquire(&s, "d1", "flight", "alice", 10, 30, false)
+            .await
+            .unwrap();
+        acquire(&s, "d1", "flight", "bob", 10, 30, true)
+            .await
+            .unwrap();
+        release(&s, "d1", "flight", "alice", false).await.unwrap();
+        assert_eq!(
+            get(&s, "d1", "flight").await.unwrap().holder,
+            "bob",
+            "释放时应把控制权交给 pending 请求人"
+        );
+    }
+
+    #[tokio::test]
+    async fn preempt_bypasses_takeover_bit() {
+        let s = state();
+        acquire(&s, "d1", "flight", "alice", 10, 30, false)
+            .await
+            .unwrap();
+        let p = preempt(&s, "d1", "flight", "bob", 20, 30).await.unwrap();
+        assert!(p.granted, "优先级抢占路径不受接管位约束");
+        assert_eq!(get(&s, "d1", "flight").await.unwrap().holder, "bob");
+    }
+
+    #[tokio::test]
+    async fn lease_survives_snapshot_roundtrip() {
+        let s = state();
+        acquire(&s, "d1", "flight", "alice", 10, 30, false)
+            .await
+            .unwrap();
+        let lease = s
+            .leases
+            .get(&keys::control_key("d1", "flight"))
+            .map(|v| v.clone())
+            .expect("租约已缓存");
+        let json = serde_json::to_string(&lease).expect("serialize");
+        let back: LeaseRecord = serde_json::from_str(&json).expect("deserialize");
+        assert!(!back.allow_takeover, "接管位必须原样往返");
+    }
+
+    #[tokio::test]
+    async fn legacy_snapshot_without_takeover_bit_defaults_to_allowed() {
+        let legacy = r#"{"drone_tag":"d1","control_type":"flight","holder":"alice","priority":10,"expire_at_ms":1}"#;
+        let back: LeaseRecord = serde_json::from_str(legacy).expect("deserialize");
+        assert!(back.allow_takeover, "旧快照缺字段时必须按「允许接管」处理");
     }
 }

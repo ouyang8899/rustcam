@@ -15,6 +15,7 @@ use super::FcLink;
 use tokio::sync::mpsc;
 
 use rustcam_drone_core::command::status;
+use rustcam_drone_fc::components::{ComponentRole, ComponentTargets};
 use rustcam_drone_proto::common as proto;
 
 use super::autopilot::{
@@ -136,16 +137,29 @@ impl PendingCommands {
 // 指令 → MAVLink
 // ---------------------------------------------------------------------------
 
+/// 命令种类 → 目标组件角色。
+///
+/// 同一台机体上有多个组件（飞控、相机、云台），每类命令发往不同组件：
+/// 导航类命令给飞控，拍照录像给相机，云台控制给云台。
+pub fn role_of(kind: &str) -> ComponentRole {
+    match kind {
+        "camera" => ComponentRole::Camera,
+        "gimbal" => ComponentRole::Gimbal,
+        _ => ComponentRole::Autopilot,
+    }
+}
+
 #[allow(deprecated)] // MAV_CMD_DO_MOUNT_CONTROL 仍是老云台兼容性最好的入口
 pub fn plan(
     autopilot: AutopilotKind,
     vehicle_type: MavType,
     target_system: u8,
-    target_component: u8,
+    targets: &ComponentTargets,
     home_alt: f64,
     kind: &str,
     params: &HashMap<String, String>,
 ) -> Result<CommandPlan, PlanError> {
+    let target_component = targets.of(role_of(kind));
     match kind {
         "takeoff" => plan_takeoff(
             autopilot,
@@ -214,13 +228,14 @@ fn plan_takeoff(
         AutopilotKind::Px4 => steps.push(Step {
             message: set_mode(
                 target_system,
+                target_component,
                 px4_custom_mode(PX4_MAIN_MODE_AUTO, PX4_SUB_MODE_AUTO_TAKEOFF),
             ),
             wait_ack: None,
             label: "px4_mode_auto_takeoff",
         }),
         AutopilotKind::ArduPilot => steps.push(Step {
-            message: set_mode(target_system, ardupilot_guided_mode(vehicle_type)),
+            message: set_mode(target_system, target_component, ardupilot_guided_mode(vehicle_type)),
             wait_ack: None,
             label: "ardupilot_mode_guided",
         }),
@@ -295,7 +310,11 @@ fn plan_goto(
         AutopilotKind::ArduPilot => Ok(CommandPlan {
             steps: vec![
                 Step {
-                    message: set_mode(target_system, ardupilot_guided_mode(vehicle_type)),
+                    message: set_mode(
+                        target_system,
+                        target_component,
+                        ardupilot_guided_mode(vehicle_type),
+                    ),
                     wait_ack: None,
                     label: "ardupilot_mode_guided",
                 },
@@ -454,11 +473,11 @@ fn command_long(
     })
 }
 
-fn set_mode(target_system: u8, custom_mode: u32) -> MavMessage {
+fn set_mode(target_system: u8, target_component: u8, custom_mode: u32) -> MavMessage {
     // SET_MODE 自 2015 年起被 MAV_CMD_DO_SET_MODE 取代；PX4 与 ArduPilot 均支持后者。
     command_long(
         target_system,
-        1,
+        target_component,
         MavCmd::MAV_CMD_DO_SET_MODE,
         [
             MavModeFlag::MAV_MODE_FLAG_CUSTOM_MODE_ENABLED.bits() as f32,
@@ -541,7 +560,7 @@ pub async fn execute(
     autopilot: AutopilotKind,
     vehicle_type: MavType,
     target_system: u8,
-    target_component: u8,
+    targets: &ComponentTargets,
     home_alt: f64,
     timeout: Duration,
     cmd: &proto::Command,
@@ -566,7 +585,7 @@ pub async fn execute(
         autopilot,
         vehicle_type,
         target_system,
-        target_component,
+        targets,
         home_alt,
         &cmd.r#type,
         &cmd.params,
@@ -679,13 +698,22 @@ mod tests {
         }
     }
 
+    /// 目标组件：飞控 1 / 相机 100 / 云台 154。
+    fn targets() -> ComponentTargets {
+        ComponentTargets {
+            autopilot: 1,
+            camera: 100,
+            gimbal: 154,
+        }
+    }
+
     #[test]
     fn px4_takeoff_sets_auto_takeoff_then_commands() {
         let plan = plan(
             AutopilotKind::Px4,
             MavType::MAV_TYPE_QUADROTOR,
             1,
-            1,
+            &targets(),
             0.0,
             "takeoff",
             &params(&[("alt", "15")]),
@@ -717,7 +745,7 @@ mod tests {
             AutopilotKind::ArduPilot,
             MavType::MAV_TYPE_QUADROTOR,
             1,
-            1,
+            &targets(),
             0.0,
             "takeoff",
             &HashMap::new(),
@@ -738,7 +766,7 @@ mod tests {
             AutopilotKind::Px4,
             MavType::MAV_TYPE_QUADROTOR,
             1,
-            1,
+            &targets(),
             0.0,
             "takeoff",
             &params(&[("alt", "900")]),
@@ -749,7 +777,7 @@ mod tests {
             AutopilotKind::Px4,
             MavType::MAV_TYPE_QUADROTOR,
             1,
-            1,
+            &targets(),
             0.0,
             "takeoff",
             &params(&[("alt", "abc")]),
@@ -763,7 +791,7 @@ mod tests {
             AutopilotKind::Px4,
             MavType::MAV_TYPE_QUADROTOR,
             1,
-            1,
+            &targets(),
             0.0,
             "land",
             &HashMap::new(),
@@ -778,7 +806,7 @@ mod tests {
             AutopilotKind::ArduPilot,
             MavType::MAV_TYPE_QUADROTOR,
             1,
-            1,
+            &targets(),
             0.0,
             "rtl",
             &HashMap::new(),
@@ -796,7 +824,7 @@ mod tests {
             AutopilotKind::Px4,
             MavType::MAV_TYPE_QUADROTOR,
             1,
-            1,
+            &targets(),
             0.0,
             "goto",
             &params(&[("lat", "31.2304"), ("lon", "121.4737"), ("alt", "25")]),
@@ -821,7 +849,7 @@ mod tests {
             AutopilotKind::Px4,
             MavType::MAV_TYPE_QUADROTOR,
             1,
-            1,
+            &targets(),
             100.0,
             "goto",
             &params(&[("lat", "31.2304"), ("lon", "121.4737"), ("alt", "25")]),
@@ -841,7 +869,7 @@ mod tests {
             AutopilotKind::ArduPilot,
             MavType::MAV_TYPE_QUADROTOR,
             1,
-            1,
+            &targets(),
             0.0,
             "goto",
             &params(&[("lat", "31.2304"), ("lon", "121.4737")]),
@@ -879,7 +907,7 @@ mod tests {
             AutopilotKind::Px4,
             MavType::MAV_TYPE_QUADROTOR,
             1,
-            1,
+            &targets(),
             0.0,
             "goto",
             &params(&[("lat", "31.0")]),
@@ -889,7 +917,7 @@ mod tests {
             AutopilotKind::Px4,
             MavType::MAV_TYPE_QUADROTOR,
             1,
-            1,
+            &targets(),
             0.0,
             "goto",
             &params(&[("lat", "91.0"), ("lon", "121.0")]),
@@ -903,7 +931,7 @@ mod tests {
             AutopilotKind::ArduPilot,
             MavType::MAV_TYPE_QUADROTOR,
             1,
-            1,
+            &targets(),
             0.0,
             "gimbal",
             &params(&[("pitch", "-30"), ("yaw", "45")]),
@@ -927,7 +955,7 @@ mod tests {
             AutopilotKind::Px4,
             MavType::MAV_TYPE_QUADROTOR,
             1,
-            1,
+            &targets(),
             0.0,
             "camera",
             &params(&[("action", "photo"), ("count", "3")]),
@@ -941,7 +969,7 @@ mod tests {
             AutopilotKind::Px4,
             MavType::MAV_TYPE_QUADROTOR,
             1,
-            1,
+            &targets(),
             0.0,
             "camera",
             &params(&[("action", "video_start")]),
@@ -956,7 +984,7 @@ mod tests {
             AutopilotKind::Px4,
             MavType::MAV_TYPE_QUADROTOR,
             1,
-            1,
+            &targets(),
             0.0,
             "camera",
             &params(&[("action", "video_stop")]),
@@ -971,7 +999,7 @@ mod tests {
             AutopilotKind::Px4,
             MavType::MAV_TYPE_QUADROTOR,
             1,
-            1,
+            &targets(),
             0.0,
             "camera",
             &params(&[("action", "selfie")]),
@@ -985,13 +1013,77 @@ mod tests {
             AutopilotKind::Px4,
             MavType::MAV_TYPE_QUADROTOR,
             1,
-            1,
+            &targets(),
             0.0,
             "self_destruct",
             &HashMap::new(),
         )
         .unwrap_err();
         assert!(err.0.contains("unsupported"));
+    }
+
+    /// 相机命令发往相机组件，不是飞控组件。
+    #[test]
+    fn camera_command_targets_the_camera_component() {
+        let plan = plan(
+            AutopilotKind::Px4,
+            MavType::MAV_TYPE_QUADROTOR,
+            1,
+            &targets(),
+            0.0,
+            "camera",
+            &params(&[("action", "photo")]),
+        )
+        .unwrap();
+        let c = command_long_of(&plan.steps[0].message);
+        assert_eq!(c.target_component, 100);
+    }
+
+    /// 云台命令发往云台组件。
+    #[test]
+    fn gimbal_command_targets_the_gimbal_component() {
+        let plan = plan(
+            AutopilotKind::Px4,
+            MavType::MAV_TYPE_QUADROTOR,
+            1,
+            &targets(),
+            0.0,
+            "gimbal",
+            &params(&[("pitch", "10")]),
+        )
+        .unwrap();
+        let c = command_long_of(&plan.steps[0].message);
+        assert_eq!(c.target_component, 154);
+    }
+
+    /// 模式切换与动作指令都发往飞控组件：组件号不写死。
+    #[test]
+    fn mode_switch_uses_the_assigned_autopilot_component() {
+        let targets = ComponentTargets {
+            autopilot: 42,
+            camera: 100,
+            gimbal: 154,
+        };
+        let plan = plan(
+            AutopilotKind::Px4,
+            MavType::MAV_TYPE_QUADROTOR,
+            1,
+            &targets,
+            0.0,
+            "takeoff",
+            &params(&[("alt", "10")]),
+        )
+        .unwrap();
+        assert_eq!(command_long_of(&plan.steps[0].message).target_component, 42);
+        assert_eq!(command_long_of(&plan.steps[1].message).target_component, 42);
+    }
+
+    #[test]
+    fn role_of_maps_command_kinds_to_components() {
+        assert_eq!(role_of("takeoff"), ComponentRole::Autopilot);
+        assert_eq!(role_of("rtl"), ComponentRole::Autopilot);
+        assert_eq!(role_of("camera"), ComponentRole::Camera);
+        assert_eq!(role_of("gimbal"), ComponentRole::Gimbal);
     }
 
     #[test]

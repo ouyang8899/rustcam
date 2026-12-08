@@ -170,6 +170,7 @@ impl DroneApi for FakeDroneApi {
         operator: &str,
         priority: i32,
         _lease_seconds: i32,
+        _allow_takeover: bool,
     ) -> Result<ControlDto, DroneApiError> {
         Ok(ControlDto {
             drone_tag: drone_tag.into(),
@@ -179,6 +180,15 @@ impl DroneApi for FakeDroneApi {
             granted: true,
             ..Default::default()
         })
+    }
+    async fn respond_takeover(
+        &self,
+        _drone_tag: &str,
+        _control_type: &str,
+        _operator: &str,
+        _decision: &str,
+    ) -> Result<ControlDto, DroneApiError> {
+        Ok(ControlDto::default())
     }
     async fn renew_control(
         &self,
@@ -625,6 +635,7 @@ impl DroneApi for UnavailableDroneApi {
         operator: &str,
         priority: i32,
         _lease_seconds: i32,
+        _allow_takeover: bool,
     ) -> Result<ControlDto, DroneApiError> {
         Ok(ControlDto {
             drone_tag: drone_tag.into(),
@@ -636,6 +647,15 @@ impl DroneApi for UnavailableDroneApi {
             reason: "控制权由 `alice` 持有".into(),
             ..Default::default()
         })
+    }
+    async fn respond_takeover(
+        &self,
+        _drone_tag: &str,
+        _control_type: &str,
+        _operator: &str,
+        _decision: &str,
+    ) -> Result<ControlDto, DroneApiError> {
+        Ok(ControlDto::default())
     }
     async fn renew_control(
         &self,
@@ -910,6 +930,16 @@ impl DroneApi for AdapterDroneApi {
         _operator: &str,
         _priority: i32,
         _lease_seconds: i32,
+        _allow_takeover: bool,
+    ) -> Result<ControlDto, DroneApiError> {
+        Ok(ControlDto::default())
+    }
+    async fn respond_takeover(
+        &self,
+        _drone_tag: &str,
+        _control_type: &str,
+        _operator: &str,
+        _decision: &str,
     ) -> Result<ControlDto, DroneApiError> {
         Ok(ControlDto::default())
     }

@@ -597,6 +597,7 @@ ws.onmessage = (e) => console.log(JSON.parse(e.data))
 | `drone:control:preempt` | `POST /api/v1/drone/control/preempt` |
 | `drone:control:release` | `POST /api/v1/drone/control/release` |
 | `drone:control:force_release` | `POST /api/v1/drone/control/force_release` |
+| `drone:control:takeover` | `POST /api/v1/drone/control/takeover/respond` |
 | `drone:command:send` | `POST /api/v1/drone/{drone_tag}/command`、`POST /api/v1/drone/routes/{id}/execute` |
 | `drone:manage` | 无人机档案、航线、围栏的增删改 |
 
@@ -623,12 +624,44 @@ ws.onmessage = (e) => console.log(JSON.parse(e.data))
 | POST | `/api/v1/drone/control/release` | 释放控制权（仅持有人） |
 | POST | `/api/v1/drone/control/renew` | 续约（仅持有人） |
 | POST | `/api/v1/drone/control/force_release` | 强制释放控制权（管理员，不受持有人限制） |
+| POST | `/api/v1/drone/control/takeover/respond` | 应答控制权交接请求（仅持有人，`yield` / `reject`） |
 | GET | `/api/v1/drone/control/{drone_tag}/{control_type}` | 查询控制权 |
 | POST | `/api/v1/drone/ws-ticket` | 签发 60s 一次性 WS ticket |
 
 > WS 票据在签发时绑定可订阅的消息类型（`drone:view` → 告警/控制权/指令回执，
 > `drone:telemetry:read` → 遥测）；`/ws/drone/*` 升级时按路径校验，越权订阅返回 `403`，
 > 票据过期或已核销返回 `401`。
+
+### 控制权接管与交接
+
+`acquire` 支持可选参数 `allow_takeover`（默认 `true`，即允许他人自动接管）：
+
+```json
+{ "drone_tag": "drone-001", "control_type": "flight", "allow_takeover": false }
+```
+
+持有者设置 `allow_takeover = false` 后，他人申请会被拒绝并转入**交接协商**：
+平台创建交接请求并通知持有者，持有者可通过
+`POST /api/v1/drone/control/takeover/respond` 应答：
+
+```json
+{ "drone_tag": "drone-001", "control_type": "flight", "decision": "yield" }
+```
+
+`decision` 取 `yield`（让出控制权）或 `reject`（维持原状）。
+未在窗口内应答则请求自动作废。
+
+> **`allow_takeover = false` 不是锁。**
+> 优先级抢占（`POST /api/v1/drone/control/preempt`，需更高 priority）
+> 无视该标志直接接管。两者并存是有意为之：抢占是安全应急通道。
+
+控制权查询额外返回 `device_exclusive`（设备层是否仍被本平台独占）
+与 `pending`（待应答的交接请求）。
+
+> **平台层租约不构成设备级排他。**
+> 平台层只保证「本平台内，控制权归 X」；
+> 设备层是否有其它 GCS 接入是独立事实，由 `device_exclusive` 呈现。
+> 检测到外部 GCS 时该标志为 `false`，并产生告警。
 
 ### 指令参数
 
@@ -671,6 +704,8 @@ ws.onmessage = (e) => console.log(JSON.parse(e.data))
   "mavlink_version": 2,
   "mavlink_sysid": 1,
   "mavlink_compid": 1,
+  "mavlink_components": { "camera": 100, "gimbal": 154 },
+  "signing_link_id": 0,
   "signing_secret": "",
   "signing_allow_unsigned": true
 }
@@ -685,11 +720,13 @@ ws.onmessage = (e) => console.log(JSON.parse(e.data))
 |---|---|
 | `drone_tag` | 平台唯一标识（主键）；新增时留空自动生成，不可修改 |
 | `adapter_id` | 该机归属的 adapter；服务端按它把设备分配给对应 adapter。留空 = 未归属，不会被分配 |
-| `mavlink_sysid` / `mavlink_compid` | 该机在归属 adapter 链路上的 system/component id（1–255）；`(adapter_id, mavlink_sysid)` 唯一 |
+| `mavlink_sysid` / `mavlink_compid` | 该机在归属 adapter 链路上的 system/component id（1–255）；`(adapter_id, mavlink_sysid)` 唯一。`mavlink_compid` 是飞控自身的组件 id |
+| `mavlink_components` | 各角色（`camera` / `gimbal` 等）的组件 id（1–255）。命令按种类寻址到对应组件（导航类→飞控、`camera`→相机、`gimbal`→云台），未登记的用 MAVLink 标准常量（相机 100、云台 154）。飞控组件 id 用 `mavlink_compid` 登记，**不接受 `autopilot` 键** |
 | `unique_id` | 登记的无人机唯一标识（`AUTOPILOT_VERSION.uid`），小写十六进制。登记后 adapter 实测值必须一致，否则该机不被分配、指令下发返回 `409` |
 | `mavlink_addr` | 该机的 MAVLink 端点（**隧道内地址**，如 `udpin:10.88.0.2:14540`）。生产禁止 `0.0.0.0`；同一 adapter 下各机端点必须唯一 |
 | `mavlink_version` | MAVLink 协议版本：`1` / `2`（默认 `2`）。版本 1 没有签名字段，不能配签名密钥 |
 | `signing_secret` | MAVLink 2 消息签名密钥（32 字节 hex）。**留空表示该机不需要签名**；服务端加密存储，接口只返回密文 |
+| `signing_link_id` | MAVLink 2 签名链路号（`0`–`2`，默认 `0`）。参与签名哈希，两端必须一致；一条链路可在运行时切换 |
 | `signing_allow_unsigned` | 是否放行未签名帧（含 MAVLink 1 帧）。仅在有密钥时生效；混发 v1/v2 的机体必须为 `true` |
 
 > 密钥落库需配置 `DRONE_SIGNING_MASTER_KEY`（64 位十六进制）；未配置时录入签名密钥会被拒绝，

@@ -1,0 +1,11 @@
+name = "px4-live"
+platform = "http://127.0.0.1:50051"
+drone_tag = "drone-001"
+
+# The simulator is absent: the target is real hardware.
+# The fc_probe endpoint must be reachable from this machine (radio link or
+# serial bridge).
+
+[[fc_probe]]
+addr = "udpin:127.0.0.1:14540"
+signing_secret = ""

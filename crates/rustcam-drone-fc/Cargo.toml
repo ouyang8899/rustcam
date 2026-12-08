@@ -1,0 +1,11 @@
+[package]
+name = "rustcam-drone-fc"
+version = "0.1.0"
+edition = "2021"
+authors = ["RustCam Team"]
+description = "Flight controller protocol contract shared by adapter and simulator"
+
+[dependencies]
+rustcam-drone-core = { path = "../rustcam-drone-core" }
+mavlink = { workspace = true }
+anyhow = { workspace = true }

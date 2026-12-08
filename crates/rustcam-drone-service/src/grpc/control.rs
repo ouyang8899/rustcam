@@ -1,7 +1,7 @@
 use rustcam_drone_proto::control::control_service_server::ControlService;
 use rustcam_drone_proto::control::{
     AcquireRequest, ForceReleaseRequest, Lease, PreemptRequest, ReleaseReply, ReleaseRequest,
-    RenewRequest, StateReply, StateRequest,
+    RenewRequest, StateReply, StateRequest, TakeoverRequest,
 };
 use tonic::{Request, Response, Status};
 
@@ -28,6 +28,7 @@ fn to_lease(outcome: &control::LeaseOutcome) -> Lease {
         preempted: outcome.preempted.clone(),
         granted: outcome.granted,
         reason: outcome.reason.clone(),
+        allow_takeover: outcome.lease.allow_takeover,
     }
 }
 
@@ -38,6 +39,8 @@ impl ControlService for ControlServiceImpl {
         request: Request<AcquireRequest>,
     ) -> Result<Response<Lease>, Status> {
         let r = request.into_inner();
+        // 缺省视为允许接管，保持与改造前一致的行为
+        let allow_takeover = r.allow_takeover.unwrap_or(true);
         let outcome = control::acquire(
             &self.state,
             &r.drone_tag,
@@ -45,6 +48,7 @@ impl ControlService for ControlServiceImpl {
             &r.operator,
             r.priority,
             r.lease_seconds,
+            allow_takeover,
         )
         .await
         .map_err(Status::invalid_argument)?;
@@ -160,11 +164,39 @@ impl ControlService for ControlServiceImpl {
                 preempted: String::new(),
                 granted: true,
                 reason: String::new(),
+                allow_takeover: l.allow_takeover,
+            });
+        let pending = control::get_pending(&self.state, &r.drone_tag, &r.control_type)
+            .await
+            .map(|p| rustcam_drone_proto::control::PendingTakeover {
+                requester: p.requester,
+                requested_at_ms: p.requested_at_ms,
+                expires_at_ms: p.expires_at_ms,
+                allow_takeover: p.allow_takeover,
             });
         Ok(Response::new(StateReply {
             held: lease.is_some(),
             lease,
+            pending,
+            device_exclusive: control::device_exclusive(&self.state, &r.drone_tag),
         }))
+    }
+
+    async fn respond_takeover(
+        &self,
+        request: Request<TakeoverRequest>,
+    ) -> Result<Response<Lease>, Status> {
+        let r = request.into_inner();
+        let outcome = control::respond_takeover(
+            &self.state,
+            &r.drone_tag,
+            &r.control_type,
+            &r.operator,
+            &r.decision,
+        )
+        .await
+        .map_err(Status::invalid_argument)?;
+        Ok(Response::new(to_lease(&outcome)))
     }
 
     async fn send_command(

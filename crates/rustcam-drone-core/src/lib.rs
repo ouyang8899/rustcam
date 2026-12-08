@@ -1,5 +1,6 @@
 pub mod command;
 pub mod event;
+pub mod hex;
 pub mod keys;
 pub mod logging;
 pub mod metrics;

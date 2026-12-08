@@ -4,6 +4,7 @@
 //! 顺序下发 `goto`，失败即中止并写审计。
 
 use rustcam_drone_core::command::{is_terminal_status, status};
+use rustcam_drone_core::hex::decode_exact_32;
 use rustcam_drone_core::telemetry::Telemetry;
 use rustcam_drone_proto::common as proto;
 use rustcam_drone_proto::control::{
@@ -96,9 +97,15 @@ pub fn profile_to_proto(p: &DroneProfileRecord) -> DroneProfile {
         mavlink_addr: p.mavlink_addr.clone(),
         signing_secret: p.signing_secret.clone(),
         signing_allow_unsigned: p.signing_allow_unsigned,
+        signing_link_id: p.signing_link_id,
         mavlink_version: p.mavlink_version,
         mavlink_sysid: p.mavlink_sysid,
         mavlink_compid: p.mavlink_compid,
+        mavlink_components: p
+            .mavlink_components
+            .iter()
+            .map(|(role, id)| (role.clone(), *id))
+            .collect(),
         adapter_id: p.adapter_id.clone(),
     }
 }
@@ -113,6 +120,33 @@ fn pick_or_keep(incoming: i32, existing: i32, default: i32) -> i32 {
     } else {
         default
     }
+}
+
+/// 校验并归一化组件寻址表：角色键小写，值为 1..=255。
+///
+/// `autopilot` 键被拒绝：飞控组件 id 由 `mavlink_compid` 字段登记，
+/// 两处都能设置会让寻址结果取决于遍历顺序。
+fn validate_components(
+    components: &std::collections::HashMap<String, i32>,
+) -> Result<std::collections::BTreeMap<String, i32>, String> {
+    let mut out = std::collections::BTreeMap::new();
+    for (role, id) in components {
+        let role = role.trim().to_ascii_lowercase();
+        if role.is_empty() {
+            return Err("component role must not be empty".into());
+        }
+        if role == "autopilot" {
+            return Err(
+                "component `autopilot` is registered by mavlink_compid, not mavlink_components"
+                    .into(),
+            );
+        }
+        if !(1..=255).contains(id) {
+            return Err(format!("invalid component id `{id}` for role `{role}`"));
+        }
+        out.insert(role, *id);
+    }
+    Ok(out)
 }
 
 /// 取档案当前的归属 adapter；档案不存在或未归属时返回空串。
@@ -173,6 +207,14 @@ pub fn upsert_profile(
             "invalid mavlink_compid `{mavlink_compid}`"
         ));
     }
+    // 签名链路号参与签名哈希，两端必须一致；0 也是合法值（主链路）。
+    let signing_link_id = profile.signing_link_id;
+    if !(0..=2).contains(&signing_link_id) {
+        return Err(format!("invalid signing_link_id `{signing_link_id}`"));
+    }
+    // 组件寻址表只放机载组件（相机/云台等）：飞控组件 id 由上面的
+    // mavlink_compid 单独登记，两个来源会打架。
+    let mavlink_components = validate_components(&profile.mavlink_components)?;
     // 链路绑定唯一：同一 adapter 下「协议族 + 端点 + 飞控系统号」三者组合唯一。
     // 同一端口可以承载多架机（按 sysid 区分），因此只看 sysid 会误判重复。
     let adapter_id = profile.adapter_id.trim().to_string();
@@ -199,6 +241,11 @@ pub fn upsert_profile(
     let secret_plain = profile.signing_secret.trim().to_string();
     if !secret_plain.is_empty() && mavlink_version == 1 {
         return Err("MAVLink 1 has no signature field: clear signing_secret".into());
+    }
+    if !secret_plain.is_empty() {
+        // MAVLink 2 签名密钥长度固定 32 字节，平台侧存 64 位十六进制。
+        // 长度不对的密钥若放行，会随分配下发，直到适配器建链才失败。
+        decode_exact_32(&secret_plain).map_err(|e| format!("invalid signing_secret: {e}"))?;
     }
     let signing_secret = if secret_plain.is_empty() {
         // 留空表示"保持原密钥"：密钥本体不外传（接口只回"是否已配置"），
@@ -244,9 +291,11 @@ pub fn upsert_profile(
         mavlink_addr,
         signing_secret,
         signing_allow_unsigned: profile.signing_allow_unsigned,
+        signing_link_id,
         mavlink_version,
         mavlink_sysid,
         mavlink_compid,
+        mavlink_components,
         adapter_id,
         link_family,
         link_endpoint,
@@ -699,9 +748,12 @@ pub async fn persist_link_params(
         mavlink_addr: record.mavlink_addr.clone(),
         signing_secret: record.signing_secret.clone(),
         signing_allow_unsigned: record.signing_allow_unsigned,
+        signing_link_id: record.signing_link_id,
         mavlink_version: record.mavlink_version,
         mavlink_sysid: record.mavlink_sysid,
         mavlink_compid: record.mavlink_compid,
+        mavlink_components: serde_json::to_string(&record.mavlink_components)
+            .map_err(|e| format!("encode mavlink_components failed: {e}"))?,
         adapter_id: record.adapter_id.clone(),
         link_family: record.link_family.clone(),
         link_endpoint: record.link_endpoint.clone(),
@@ -1817,9 +1869,11 @@ mod tests {
             mavlink_addr: String::new(),
             signing_secret: String::new(),
             signing_allow_unsigned: true,
+            signing_link_id: 0,
             mavlink_version: 2,
             mavlink_sysid: 1,
             mavlink_compid: 1,
+            mavlink_components: Default::default(),
             adapter_id: String::new(),
         }
     }
@@ -1887,6 +1941,23 @@ mod tests {
         p.mavlink_version = 1;
         p.signing_secret = "aabb".into();
         assert!(upsert_profile(&state, p, "tester").is_err());
+    }
+
+    #[test]
+    fn signing_secret_must_decode_to_32_bytes() {
+        let state = state_with_master();
+
+        let mut p = profile();
+        p.signing_secret = "0011".into();
+        assert!(upsert_profile(&state, p, "tester").is_err());
+
+        let mut p = profile();
+        p.signing_secret = "zz".into();
+        assert!(upsert_profile(&state, p, "tester").is_err());
+
+        let mut p = profile();
+        p.signing_secret = "00".repeat(32);
+        assert!(upsert_profile(&state, p, "tester").is_ok());
     }
 
     #[test]

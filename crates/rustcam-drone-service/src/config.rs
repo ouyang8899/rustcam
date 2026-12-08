@@ -12,6 +12,12 @@ fn default_heartbeat() -> u64 {
 fn default_lease() -> u32 {
     30
 }
+fn default_takeover_timeout() -> u32 {
+    30
+}
+fn default_takeover_grant_window() -> u32 {
+    10
+}
 fn default_max_inflight() -> usize {
     1024
 }
@@ -47,6 +53,16 @@ pub struct DroneConfig {
     pub adapter_heartbeat_sec: u64,
     #[serde(default = "default_lease")]
     pub default_lease_sec: u32,
+    /// 交接请求的等待窗口（秒）：持有者应答「让出/拒绝」的时限。
+    ///
+    /// 取值 3–60，与 MAVLink operator control 规范的 param3 一致。
+    #[serde(default = "default_takeover_timeout")]
+    pub takeover_timeout_sec: u32,
+    /// 同意让出后申请人取走控制权的窗口（秒）。
+    ///
+    /// 规范固定为 10 秒；本实现为直接移交，此值仅作兜底上限。
+    #[serde(default = "default_takeover_grant_window")]
+    pub takeover_grant_window_sec: u32,
     #[serde(default)]
     pub risk_enabled: bool,
     /// 超速阈值（米/秒）；0 表示使用默认值 30。
@@ -90,6 +106,8 @@ impl Default for DroneConfig {
             metrics_addr: default_metrics_addr(),
             adapter_heartbeat_sec: default_heartbeat(),
             default_lease_sec: default_lease(),
+            takeover_timeout_sec: default_takeover_timeout(),
+            takeover_grant_window_sec: default_takeover_grant_window(),
             risk_enabled: false,
             risk_max_speed_mps: 0.0,
             max_inflight_commands: default_max_inflight(),

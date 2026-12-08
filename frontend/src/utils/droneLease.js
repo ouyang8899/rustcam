@@ -9,3 +9,6 @@ export const LEASE_OPTIONS = [
 ]
 
 export const DEFAULT_LEASE_SECONDS = 300
+
+// 设备层排他失效时的提示文案。
+export const DEVICE_EXCLUSIVE_WARNING = '检测到外部 GCS 接入，本平台控制权不构成设备级排他'

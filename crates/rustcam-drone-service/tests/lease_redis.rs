@@ -51,14 +51,14 @@ async fn redis_lua_arbitration_follows_rule_semantics() {
     let redis = state.redis.clone().expect("redis 已连接");
     cleanup(&redis, "drone-it-1").await;
 
-    // 1) 无人持有时 acquire 成功
-    let a = control::acquire(&state, "drone-it-1", "flight", "alice", 10, 30)
+    // 1) 无人持有时 acquire 成功（禁止自动接管，使后续申请被拒而非转移）
+    let a = control::acquire(&state, "drone-it-1", "flight", "alice", 10, 30, false)
         .await
         .unwrap();
     assert!(a.granted, "无人持有时 acquire 应成功");
 
-    // 2) 有人持有且未过期时 acquire 失败（不抢占），即使优先级更高
-    let b = control::acquire(&state, "drone-it-1", "flight", "bob", 99, 30)
+    // 2) 有人持有且未过期时 acquire 失败（禁止接管 + 不按优先级抢占）
+    let b = control::acquire(&state, "drone-it-1", "flight", "bob", 99, 30, true)
         .await
         .unwrap();
     assert!(!b.granted, "acquire 不得抢占");
@@ -122,7 +122,7 @@ async fn redis_lease_expires_and_can_be_reacquired() {
     let redis = state.redis.clone().expect("redis 已连接");
     cleanup(&redis, "drone-it-2").await;
 
-    let a = control::acquire(&state, "drone-it-2", "flight", "alice", 10, 5)
+    let a = control::acquire(&state, "drone-it-2", "flight", "alice", 10, 5, true)
         .await
         .unwrap();
     assert!(a.granted);
@@ -138,4 +138,61 @@ async fn redis_lease_expires_and_can_be_reacquired() {
     assert!(ttl <= 5_000, "TTL 与租约一致，实际 {ttl}ms");
 
     cleanup(&redis, "drone-it-2").await;
+}
+
+#[tokio::test]
+async fn redis_allow_takeover_true_transfers_ownership() {
+    let Some(state) = state_with_redis().await else {
+        return;
+    };
+    let redis = state.redis.clone().expect("redis 已连接");
+    cleanup(&redis, "drone-it-3").await;
+
+    // alice 持有，允许自动接管
+    let a = control::acquire(&state, "drone-it-3", "flight", "alice", 10, 30, true)
+        .await
+        .unwrap();
+    assert!(a.granted);
+    assert!(a.lease.allow_takeover);
+
+    // bob 申请 → 直接授予并转移
+    let b = control::acquire(&state, "drone-it-3", "flight", "bob", 10, 30, true)
+        .await
+        .unwrap();
+    assert!(b.granted, "allow_takeover=true 时应直接转移");
+    assert_eq!(b.lease.holder, "bob");
+    assert_eq!(b.preempted, "alice", "必须返回被顶替者");
+
+    cleanup(&redis, "drone-it-3").await;
+}
+
+#[tokio::test]
+async fn redis_allow_takeover_false_creates_pending_request() {
+    let Some(state) = state_with_redis().await else {
+        return;
+    };
+    let redis = state.redis.clone().expect("redis 已连接");
+    cleanup(&redis, "drone-it-4").await;
+
+    let a = control::acquire(&state, "drone-it-4", "flight", "alice", 10, 30, false)
+        .await
+        .unwrap();
+    assert!(a.granted);
+
+    // bob 申请 → 被拒并创建 pending
+    let b = control::acquire(&state, "drone-it-4", "flight", "bob", 10, 30, true)
+        .await
+        .unwrap();
+    assert!(!b.granted, "allow_takeover=false 时不得授予");
+    assert_eq!(b.lease.holder, "alice", "原持有者不变");
+    assert!(b.pending, "必须创建 pending 交接请求");
+
+    // pending 存在时再次申请 → 仍然失败，不重复创建
+    let c = control::acquire(&state, "drone-it-4", "flight", "carol", 10, 30, true)
+        .await
+        .unwrap();
+    assert!(!c.granted);
+    assert!(!c.pending, "同一控制权不得重复创建 pending");
+
+    cleanup(&redis, "drone-it-4").await;
 }

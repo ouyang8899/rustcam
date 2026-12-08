@@ -42,6 +42,11 @@ CREATE TABLE IF NOT EXISTS drone_device (
   mavlink_addr  text,
   signing_secret text,
   signing_allow_unsigned boolean NOT NULL DEFAULT true,
+  -- MAVLink 2 签名的链路号：参与签名哈希，两端必须一致；0 = 主链路。
+  signing_link_id smallint NOT NULL DEFAULT 0,
+  -- 各角色的组件 id（"camera" / "gimbal" 等）：目标组件写在消息体里，
+  -- 一条链路可以发往机上的多个组件。
+  mavlink_components jsonb NOT NULL DEFAULT '{}'::jsonb,
   mavlink_version smallint NOT NULL DEFAULT 2,
   mavlink_sysid   smallint NOT NULL DEFAULT 1,
   mavlink_compid  smallint NOT NULL DEFAULT 1,
@@ -59,6 +64,8 @@ CREATE INDEX IF NOT EXISTS idx_drone_device_adapter_id ON drone_device (adapter_
 ALTER TABLE drone_device ADD COLUMN IF NOT EXISTS link_family   text;
 ALTER TABLE drone_device ADD COLUMN IF NOT EXISTS link_endpoint text;
 ALTER TABLE drone_device ADD COLUMN IF NOT EXISTS fc_sysid      smallint;
+ALTER TABLE drone_device ADD COLUMN IF NOT EXISTS signing_link_id smallint NOT NULL DEFAULT 0;
+ALTER TABLE drone_device ADD COLUMN IF NOT EXISTS mavlink_components jsonb NOT NULL DEFAULT '{}'::jsonb;
 
 -- 回填：把既有的 mavlink_addr / mavlink_sysid 归一化成协议中立的链路身份。
 UPDATE drone_device

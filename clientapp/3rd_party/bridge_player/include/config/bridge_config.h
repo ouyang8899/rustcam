@@ -10,5 +10,6 @@ namespace BridgePlayer {
         int udp_port_min = 30000;
         int udp_port_max = 60000;
         uint16_t video_decode_type{ (uint16_t)VideoDecodeType::AUTO };
+        uint16_t video_render_type{(uint16_t)VideoRenderType::AUTO};
     }GlobalContextConfig;
 }

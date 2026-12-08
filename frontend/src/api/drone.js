@@ -141,13 +141,14 @@ function errorMessage(err, fallback) {
   return err?.response?.data?.message || err?.message || fallback
 }
 
-export async function acquireControl(deviceId, controlType = 'flight', priority = 10, leaseSeconds = 60) {
+export async function acquireControl(deviceId, controlType = 'flight', priority = 10, leaseSeconds = 60, allowTakeover = true) {
   try {
     const res = await request.post('/drone/control/acquire', {
       drone_tag: deviceId,
       control_type: controlType,
       priority,
       lease_seconds: leaseSeconds,
+      allow_takeover: allowTakeover,
     })
     return res.data.data
   } catch (err) {
@@ -155,6 +156,23 @@ export async function acquireControl(deviceId, controlType = 'flight', priority 
       granted: false,
       held: false,
       reason: errorMessage(err, '控制权不可用'),
+    }
+  }
+}
+
+export async function respondTakeover(deviceId, controlType = 'flight', decision) {
+  try {
+    const res = await request.post('/drone/control/takeover/respond', {
+      drone_tag: deviceId,
+      control_type: controlType,
+      decision,
+    })
+    return res.data.data
+  } catch (err) {
+    return {
+      granted: false,
+      held: false,
+      reason: errorMessage(err, '交接应答失败'),
     }
   }
 }

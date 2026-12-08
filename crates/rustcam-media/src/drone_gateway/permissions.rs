@@ -21,6 +21,8 @@ pub const CONTROL_PREEMPT: &str = "control:preempt";
 pub const CONTROL_RELEASE: &str = "control:release";
 /// 强制释放控制权（管理员）。
 pub const CONTROL_FORCE_RELEASE: &str = "control:force_release";
+/// 应答控制权交接请求（yield/reject）。
+pub const CONTROL_TAKEOVER: &str = "control:takeover";
 /// 下发指令。
 pub const COMMAND_SEND: &str = "command:send";
 /// 管理无人机档案、航线与围栏。
@@ -34,6 +36,7 @@ pub const ALL_PERMISSIONS: &[(&str, &str)] = &[
     ("drone:control:preempt", "抢占控制权"),
     ("drone:control:release", "释放控制权"),
     ("drone:control:force_release", "强制释放控制权"),
+    ("drone:control:takeover", "应答控制权交接请求"),
     ("drone:command:send", "下发指令"),
     ("drone:manage", "管理无人机档案、航线与围栏"),
 ];
@@ -104,6 +107,7 @@ pub fn required_permissions(path: &str, method: &str) -> Option<&'static [&'stat
         ("/api/v1/drone/control/preempt", "POST") => Some(&[CONTROL_PREEMPT]),
         ("/api/v1/drone/control/release", "POST") => Some(&[CONTROL_RELEASE]),
         ("/api/v1/drone/control/renew", "POST") => Some(&[CONTROL_ACQUIRE]),
+        ("/api/v1/drone/control/takeover/respond", "POST") => Some(&[CONTROL_TAKEOVER]),
         ("/api/v1/drone/control/force_release", "POST") => Some(&[CONTROL_FORCE_RELEASE]),
         ("/api/v1/drone/control/{drone_tag}/{control_type}", "GET") => Some(VIEW_ONLY),
         // 机载链路实体（adapter）：读配置只要查看权，改配置与启停要管理权。
@@ -148,6 +152,7 @@ mod tests {
             "drone:control:preempt",
             "drone:control:release",
             "drone:control:force_release",
+            "drone:control:takeover",
             "drone:command:send",
         ] {
             assert!(
@@ -207,6 +212,7 @@ mod tests {
             ("/api/v1/drone/control/preempt", "POST"),
             ("/api/v1/drone/control/release", "POST"),
             ("/api/v1/drone/control/renew", "POST"),
+            ("/api/v1/drone/control/takeover/respond", "POST"),
             ("/api/v1/drone/control/force_release", "POST"),
             ("/api/v1/drone/control/{drone_tag}/{control_type}", "GET"),
             ("/api/v1/drone/ws-ticket", "POST"),

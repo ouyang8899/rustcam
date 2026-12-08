@@ -12,7 +12,7 @@ use crate::commands;
 use crate::presence;
 use crate::registry::Registry;
 use crate::shadow;
-use crate::state::DroneState;
+use crate::state::{DeviceEntry, DroneState};
 
 pub struct AdapterLinkService {
     pub state: DroneState,
@@ -201,6 +201,33 @@ async fn handle_device_event(state: &DroneState, event: rustcam_drone_proto::com
             });
             return;
         }
+        // 外部 GCS 检测：设备层排他假设失效，必须告警，且不能再用平台租约代表设备独占。
+        "external_gcs" | "external_gcs_command" => {
+            {
+                let mut device = state
+                    .devices
+                    .entry(event.drone_tag.clone())
+                    .or_insert_with(|| DeviceEntry::new(&event.drone_tag, "", "", event.ts_ms));
+                device.device_exclusive = false;
+                if !device.external_gcs.contains(&event.detail) {
+                    device.external_gcs.push(event.detail.clone());
+                }
+            }
+            let (level, rule) = match event.r#type.as_str() {
+                "external_gcs_command" => ("critical", "external_gcs_command"),
+                _ => ("warning", "external_gcs"),
+            };
+            let _ = state.event_tx.send(DroneEvent::Alert {
+                drone_tag: event.drone_tag,
+                rule: rule.to_string(),
+                level: level.to_string(),
+                message: format!(
+                    "{}：设备层排他已失效，本平台控制权不构成设备级独占",
+                    event.detail
+                ),
+            });
+            return;
+        }
         _ => {}
     }
 
@@ -326,7 +353,7 @@ mod tests {
         assert_eq!(entry.last_seq, 1);
 
         // 3) 下行指令：先拿控制权，再 service → adapter
-        crate::control::acquire(&state, "drone-001", "flight", "tester", 10, 30)
+        crate::control::acquire(&state, "drone-001", "flight", "tester", 10, 30, true)
             .await
             .unwrap();
         let reply = commands::submit(
@@ -383,7 +410,8 @@ mod tests {
     /// adapter 重启（同一 adapter_id 重新注册）后，新会话接管旧会话，
     /// 旧会话被判定为 superseded，不再影响新会话的设备归属。
     #[tokio::test]
-    async fn re_register_supersedes_previous_session() {        let state = DroneState::new(DroneConfig::default());
+    async fn re_register_supersedes_previous_session() {
+        let state = DroneState::new(DroneConfig::default());
         state
             .device_to_adapter
             .insert("drone-001".into(), "a-1".into());
@@ -485,11 +513,77 @@ mod tests {
             .expect("应产生告警")
             .expect("事件通道");
         match alert {
-            rustcam_drone_core::event::DroneEvent::Alert {
-                rule, level, ..
-            } => {
+            rustcam_drone_core::event::DroneEvent::Alert { rule, level, .. } => {
                 assert_eq!(rule, "link_reconfig_failed");
                 assert_eq!(level, "error");
+            }
+            other => panic!("expected Alert, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn external_gcs_event_clears_device_exclusive() {
+        let state = crate::state::DroneState::new(Default::default());
+        assert!(
+            !crate::control::device_exclusive(&state, "d1"),
+            "未知设备不应视为独占"
+        );
+        state.devices.insert(
+            "d1".into(),
+            crate::state::DeviceEntry::new("d1", "mavlink", "a-1", 1),
+        );
+        assert!(
+            crate::control::device_exclusive(&state, "d1"),
+            "未检测到外部 GCS 时应视为独占"
+        );
+
+        handle_device_event(
+            &state,
+            proto::DeviceEvent {
+                drone_tag: "d1".into(),
+                r#type: "external_gcs".into(),
+                detail: "external GCS sysid=99 compid=1".into(),
+                ts_ms: 1,
+            },
+        )
+        .await;
+
+        assert!(
+            !crate::control::device_exclusive(&state, "d1"),
+            "检测到外部 GCS 后必须置为非独占"
+        );
+        let entry = state.devices.get("d1").unwrap();
+        assert_eq!(entry.external_gcs, vec!["external GCS sysid=99 compid=1"]);
+    }
+
+    #[tokio::test]
+    async fn external_gcs_command_event_also_clears_device_exclusive() {
+        let state = crate::state::DroneState::new(Default::default());
+        let mut events = state.event_tx.subscribe();
+
+        handle_device_event(
+            &state,
+            proto::DeviceEvent {
+                drone_tag: "d1".into(),
+                r#type: "external_gcs_command".into(),
+                detail: "external GCS sysid=99 commanding=true".into(),
+                ts_ms: 1,
+            },
+        )
+        .await;
+
+        assert!(
+            !crate::control::device_exclusive(&state, "d1"),
+            "外部 GCS 下发指令后必须置为非独占"
+        );
+        let alert = tokio::time::timeout(std::time::Duration::from_secs(2), events.recv())
+            .await
+            .expect("应产生告警")
+            .expect("事件通道");
+        match alert {
+            rustcam_drone_core::event::DroneEvent::Alert { rule, level, .. } => {
+                assert_eq!(rule, "external_gcs_command");
+                assert_eq!(level, "critical");
             }
             other => panic!("expected Alert, got {other:?}"),
         }

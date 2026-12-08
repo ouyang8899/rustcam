@@ -191,6 +191,24 @@
         <el-form-item label="Component ID">
           <el-input-number v-model="form.mavlink_compid" :min="1" :max="255" style="width: 100%" />
         </el-form-item>
+        <el-form-item label="签名链路号">
+          <el-input-number v-model="form.signing_link_id" :min="0" :max="2" style="width: 100%" />
+          <div class="muted form-hint">MAVLink 2 签名链路号，两端必须一致；0 = 主链路。</div>
+        </el-form-item>
+        <el-form-item label="组件寻址">
+          <div class="component-editor">
+            <div v-for="(entry, idx) in componentRows" :key="idx" class="component-row">
+              <el-input v-model="entry.role" placeholder="camera / gimbal" />
+              <el-input-number v-model="entry.id" :min="1" :max="255" />
+              <el-button link type="danger" @click="removeComponent(idx)">删除</el-button>
+            </div>
+            <el-button link type="primary" @click="addComponent">+ 添加组件</el-button>
+            <div class="muted form-hint">
+              按命令种类自动寻址：导航类→飞控，camera→相机，gimbal→云台；未配置的用 MAVLink 默认值。
+              飞控组件请用上面的 Component ID，不要在此登记 autopilot。
+            </div>
+          </div>
+        </el-form-item>
         <el-form-item label="签名密钥">
           <el-input
             v-model="form.signing_secret"
@@ -271,11 +289,14 @@ const emptyForm = () => ({
   mavlink_version: 2,
   mavlink_sysid: 1,
   mavlink_compid: 1,
+  signing_link_id: 0,
   signing_secret: '',
   signing_allow_unsigned: true,
 })
 
 const form = reactive(emptyForm())
+// 组件寻址表：角色 → 组件 id，编辑时与 form 分开维护，保存时再合成。
+const componentRows = ref([])
 
 const armedCount = computed(() =>
   store.drones.filter(d => d.last_telemetry?.armed).length
@@ -317,6 +338,9 @@ function openEditor(row = null) {
   form.autopilot = row?.autopilot || 'auto'
   form.mavlink_version = row?.mavlink_version || 2
   editingHasSecret.value = !!row?.has_signing_secret
+  componentRows.value = Object.entries(row?.mavlink_components || {}).map(
+    ([role, id]) => ({ role, id })
+  )
   form.camera_device_tags = [...(row?.camera_device_tags || [])]
   originalCameraTags.value = [...form.camera_device_tags]
   editorVisible.value = true
@@ -334,6 +358,32 @@ function removeCameraTag(tag) {
   form.camera_device_tags = form.camera_device_tags.filter(t => t !== tag)
 }
 
+function addComponent() {
+  componentRows.value.push({ role: '', id: 100 })
+}
+
+function removeComponent(idx) {
+  componentRows.value.splice(idx, 1)
+}
+
+function collectComponents() {
+  const components = {}
+  for (const entry of componentRows.value) {
+    const role = (entry.role || '').trim().toLowerCase()
+    if (!role) continue
+    if (role === 'autopilot') {
+      toast.warning('飞控组件请用 Component ID 配置，不能登记为 autopilot')
+      return null
+    }
+    if (!(entry.id >= 1 && entry.id <= 255)) {
+      toast.warning(`组件 ${role} 的 id 必须在 1..255 之间`)
+      return null
+    }
+    components[role] = entry.id
+  }
+  return components
+}
+
 async function save() {
   if (form.unique_id.trim() && !/^[0-9a-f]+$/.test(form.unique_id.trim())) {
     toast.warning('唯一标识必须是十六进制字符串')
@@ -343,8 +393,10 @@ async function save() {
     toast.warning('MAVLink 1 没有签名字段，不能配置签名密钥')
     return
   }
+  const components = collectComponents()
+  if (components === null) return
   try {
-    const saved = await store.saveDrone({ ...form })
+    const saved = await store.saveDrone({ ...form, mavlink_components: components })
     await syncCameras(saved)
     editorVisible.value = false
     if (!form.mavlink_addr.trim() && saved?.mavlink_addr) {
@@ -493,6 +545,22 @@ onMounted(refresh)
 }
 .option-tag {
   float: right;
+}
+.component-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.component-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.component-row .el-input {
+  flex: 1;
+}
+.component-row .el-input-number {
+  width: 120px;
 }
 .link-cell {
   font-size: 12px;

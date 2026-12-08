@@ -1,0 +1,18 @@
+name = "px4-sim"
+platform = "http://127.0.0.1:50051"
+drone_tag = "drone-001"
+
+simulator = "target/debug/rustcam-drone-sim.exe"
+simulator_args = [
+    "--addr", "udpout:127.0.0.1:14540",
+    "--autopilot", "px4",
+    "--uid", "0011223344556677",
+    "--sysid", "1",
+]
+
+# The probe talks to the simulator directly. It shares the simulator's target
+# port, so the adapter must not bind the same port while the link-level cases
+# run.
+[[fc_probe]]
+addr = "udpin:0.0.0.0:14540"
+signing_secret = ""

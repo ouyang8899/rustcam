@@ -15,18 +15,32 @@ use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::Duration;
 
 use ::mavlink::dialects::ardupilotmega::MavMessage;
-use ::mavlink::{MAVLinkV2MessageRaw, MavFrame, MavHeader, MavlinkVersion};
+use ::mavlink::{MavHeader};
+use rustcam_drone_fc::link::LinkConfig;
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
 
+use super::frame::{self, FrameProtocol};
+
 /// MAVLink 1 起始字节。
+#[cfg(test)]
 const STX_V1: u8 = 0xFE;
 /// MAVLink 2 起始字节。
+#[cfg(test)]
 const STX_V2: u8 = 0xFD;
 /// 收包缓冲；MAVLink 2 最大帧 280 字节，留足余量。
 const RECV_BUF: usize = 2048;
 
 type RouteSender = mpsc::UnboundedSender<(MavHeader, MavMessage)>;
+
+/// 单条飞控流（sysid）的协议参数。
+///
+/// 一个共享端口上不同飞控可以用不同的 MAVLink 版本与签名密钥，因此这些参数
+/// 按流登记而不是按端口登记。参数逐帧生效，平台改了可就地更新这一流。
+#[derive(Clone)]
+struct StreamState {
+    protocol: FrameProtocol,
+}
 
 /// 一个共享 UDP 监听端口。
 pub struct SharedEndpoint {
@@ -34,6 +48,7 @@ pub struct SharedEndpoint {
     socket: Arc<UdpSocket>,
     peers: StdMutex<HashMap<u8, SocketAddr>>,
     routes: RwLock<HashMap<u8, RouteSender>>,
+    streams: RwLock<HashMap<u8, StreamState>>,
     sequence: AtomicU8,
     shutdown: watch::Sender<bool>,
     closed: AtomicBool,
@@ -49,6 +64,7 @@ impl SharedEndpoint {
             socket,
             peers: StdMutex::new(HashMap::new()),
             routes: RwLock::new(HashMap::new()),
+            streams: RwLock::new(HashMap::new()),
             sequence: AtomicU8::new(0),
             shutdown: shutdown_tx,
             closed: AtomicBool::new(false),
@@ -72,13 +88,36 @@ impl SharedEndpoint {
     }
 
     /// 订阅某个飞控 `sysid` 的入站帧。返回接收端与用于注销的句柄。
-    pub fn subscribe(&self, sysid: u8) -> (mpsc::UnboundedReceiver<(MavHeader, MavMessage)>, RouteSender) {
+    ///
+    /// 链路参数按流登记：同一端口上不同飞控可以用不同的 MAVLink 版本与签名密钥。
+    pub fn subscribe(
+        &self,
+        sysid: u8,
+        link: &LinkConfig,
+    ) -> (mpsc::UnboundedReceiver<(MavHeader, MavMessage)>, RouteSender) {
         let (tx, rx) = mpsc::unbounded_channel();
         self.routes
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .insert(sysid, tx.clone());
+        self.streams
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                sysid,
+                StreamState {
+                    protocol: FrameProtocol::new(link),
+                },
+            );
         (rx, tx)
+    }
+
+    /// 就地更新一条流的协议参数：版本与签名逐帧决定，更新不必重建端口。
+    pub fn update_stream_protocol(&self, sysid: u8, protocol: FrameProtocol) {
+        let mut streams = self.streams.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = streams.get_mut(&sysid) {
+            state.protocol = protocol;
+        }
     }
 
     /// 注销订阅；仅当当前登记的就是 `sender` 本身时移除（避免重连时误删新订阅）。
@@ -139,11 +178,21 @@ impl SharedEndpoint {
             return Ok(());
         };
 
-        let mut raw = MAVLinkV2MessageRaw::new();
+        let stream = self
+            .streams
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&sysid)
+            .cloned();
+
         let mut frame_header = *header;
         frame_header.sequence = self.sequence.fetch_add(1, Ordering::Relaxed);
-        raw.serialize_message(frame_header, msg);
-        self.socket.send_to(raw.raw_bytes(), peer).await?;
+
+        let raw = match stream.as_ref() {
+            Some(state) => state.protocol.encode(&frame_header, msg),
+            None => FrameProtocol::default().encode(&frame_header, msg),
+        };
+        self.socket.send_to(&frame::raw_bytes(&raw), peer).await?;
         Ok(())
     }
 }
@@ -218,12 +267,12 @@ async fn dispatch(endpoint: Arc<SharedEndpoint>, mut shutdown_rx: watch::Receive
             }
         };
 
-        let Some(frame) = decode_frame(&buf[..len]) else {
+        let Some((header, msg)) = decode_frame(&buf[..len], &endpoint) else {
             tracing::debug!(key = %endpoint.key, bytes = len, "dropped undecodable mavlink frame");
             continue;
         };
 
-        let sysid = frame.header.system_id as u8;
+        let sysid = header.system_id as u8;
         endpoint
             .peers
             .lock()
@@ -237,45 +286,31 @@ async fn dispatch(endpoint: Arc<SharedEndpoint>, mut shutdown_rx: watch::Receive
             .get(&sysid)
             .cloned();
         if let Some(sender) = sender {
-            let _ = sender.send((frame.header, frame.msg));
+            let _ = sender.send((header, msg));
         } else {
             tracing::debug!(key = %endpoint.key, sysid, "no subscriber for shared endpoint frame");
         }
     }
 }
 
-/// 从完整帧（含 STX）解析出 `MavFrame`。
+/// 从完整帧（含 STX）解析出头部与消息，并按该流的签名配置验签。
 ///
-/// `deser_with_flags` 的入参必须从 sequence 字段开始、且只包含声明长度的 payload
-/// （不含 CRC）。MAVLink 2 会裁掉 payload 末尾的 0，解析器再补零，因此这里必须
-/// 按帧头的 `len` 精确切片，不能把 CRC 也当成 payload 传进去。
-fn decode_frame(buf: &[u8]) -> Option<MavFrame<MavMessage>> {
-    let payload_len = *buf.get(1)? as usize;
-    match buf.first().copied()? {
-        // STX(1) + len(1) + seq/sysid/compid/msgid(4) + payload + crc(2)
-        STX_V1 => {
-            let end = 2 + 4 + payload_len;
-            if buf.len() < end + 2 {
-                return None;
-            }
-            MavFrame::deser_with_flags(MavlinkVersion::V1, 0, &buf[2..end]).ok()
-        }
-        // STX(1) + len(1) + incompat(1) + compat(1) + seq/sysid/compid/msgid(6)
-        // + payload + crc(2)；`IFLAG_SYSID32` 时 sysid 多 3 字节。
-        STX_V2 => {
-            let incompat = *buf.get(2)?;
-            let sysid_extra = if incompat & ::mavlink::consts::v2::IFLAG_SYSID32 != 0 {
-                3
-            } else {
-                0
-            };
-            let end = 4 + 6 + sysid_extra + payload_len;
-            if buf.len() < end + 2 {
-                return None;
-            }
-            MavFrame::deser_with_flags(MavlinkVersion::V2, incompat, &buf[4..end]).ok()
-        }
-        _ => None,
+/// 验签需要先知道 sysid 才能找到对应的密钥，而 sysid 在帧头里，
+/// 因此这里先做一次不验签的解析拿到 sysid，再按该流的配置重新解析。
+fn decode_frame(buf: &[u8], endpoint: &SharedEndpoint) -> Option<(MavHeader, MavMessage)> {
+    // The sysid lives in the frame header, so parse once without
+    // verification to learn which key applies to this stream.
+    let (header, _) = frame::decode_unsigned(buf)?;
+    let sysid = header.system_id as u8;
+    let protocol = endpoint
+        .streams
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&sysid)
+        .map(|state| state.protocol.clone());
+    match protocol {
+        Some(protocol) => protocol.decode(buf),
+        None => frame::decode_unsigned(buf),
     }
 }
 
@@ -283,6 +318,8 @@ fn decode_frame(buf: &[u8]) -> Option<MavFrame<MavMessage>> {
 mod tests {
     use super::*;
     use ::mavlink::dialects::ardupilotmega::{HEARTBEAT_DATA, MavAutopilot, MavModeFlag, MavType};
+    use ::mavlink::{MavlinkVersion, SigningConfig, SigningData, MAVLinkV2MessageRaw};
+    use rustcam_drone_fc::link::SigningProfile;
 
     fn heartbeat() -> MavMessage {
         MavMessage::HEARTBEAT(HEARTBEAT_DATA {
@@ -320,8 +357,8 @@ mod tests {
         let endpoint = SharedEndpoint::bind("test".into(), "127.0.0.1:0").await.unwrap();
         let server = endpoint.local_addr().unwrap();
 
-        let (mut rx1, _h1) = endpoint.subscribe(1);
-        let (mut rx2, _h2) = endpoint.subscribe(2);
+        let (mut rx1, _h1) = endpoint.subscribe(1, &LinkConfig::default());
+        let (mut rx2, _h2) = endpoint.subscribe(2, &LinkConfig::default());
 
         let _fc1 = fake_fc(1, server).await;
         let _fc2 = fake_fc(2, server).await;
@@ -348,8 +385,8 @@ mod tests {
         let endpoint = SharedEndpoint::bind("test".into(), "127.0.0.1:0").await.unwrap();
         let server = endpoint.local_addr().unwrap();
 
-        let (mut rx1, _h1) = endpoint.subscribe(1);
-        let (mut rx2, _h2) = endpoint.subscribe(2);
+        let (mut rx1, _h1) = endpoint.subscribe(1, &LinkConfig::default());
+        let (mut rx2, _h2) = endpoint.subscribe(2, &LinkConfig::default());
         let fc1 = fake_fc(1, server).await;
         let fc2 = fake_fc(2, server).await;
         // 等待分派器记录两个对端。
@@ -364,8 +401,8 @@ mod tests {
             .await
             .expect("fc1 should receive the command")
             .unwrap();
-        let frame = decode_frame(&buf[..len]).expect("valid frame");
-        assert_eq!(frame.header.system_id, 255);
+        let (frame_header, _) = frame::decode_unsigned(&buf[..len]).expect("valid frame");
+        assert_eq!(frame_header.system_id, 255);
 
         let received = tokio::time::timeout(Duration::from_millis(300), fc2.recv_from(&mut buf)).await;
         assert!(received.is_err(), "fc2 must not receive fc1's command");
@@ -374,7 +411,7 @@ mod tests {
     #[tokio::test]
     async fn endpoint_closes_when_last_subscriber_leaves() {
         let endpoint = SharedEndpoint::bind("test".into(), "127.0.0.1:0").await.unwrap();
-        let (_rx, handle) = endpoint.subscribe(7);
+        let (_rx, handle) = endpoint.subscribe(7, &LinkConfig::default());
         assert_eq!(endpoint.subscriber_count(), 1);
         endpoint.release(7, &handle);
         assert_eq!(endpoint.subscriber_count(), 0);
@@ -384,10 +421,146 @@ mod tests {
     #[tokio::test]
     async fn release_keeps_newer_subscription() {
         let endpoint = SharedEndpoint::bind("test".into(), "127.0.0.1:0").await.unwrap();
-        let (_old_rx, old_handle) = endpoint.subscribe(3);
-        let (_new_rx, _new_handle) = endpoint.subscribe(3);
+        let (_old_rx, old_handle) = endpoint.subscribe(3, &LinkConfig::default());
+        let (_new_rx, _new_handle) = endpoint.subscribe(3, &LinkConfig::default());
         endpoint.release(3, &old_handle);
         assert_eq!(endpoint.subscriber_count(), 1);
         assert!(!endpoint.is_closed());
+    }
+
+    #[test]
+    fn signed_frames_need_the_matching_key() {
+        let key = [7u8; 32];
+        let link = LinkConfig {
+            version: Some(MavlinkVersion::V2),
+            signing: Some(SigningProfile {
+                secret_key: key,
+                link_id: 0,
+            }),
+            allow_unsigned: false,
+        };
+        let protocol = FrameProtocol::new(&link);
+        let raw = protocol.encode(&header(3), &heartbeat());
+        let good = frame::raw_bytes(&raw);
+
+        // Correctly signed frame is accepted.
+        assert!(protocol.decode(&good).is_some());
+
+        // Tampered payload must be rejected.
+        let mut tampered = good.clone();
+        tampered[9] ^= 0xFF;
+        assert!(protocol.decode(&tampered).is_none());
+
+        // Unsigned frame rejected when allow_unsigned is false.
+        let unsigned = FrameProtocol::new(&LinkConfig {
+            version: Some(MavlinkVersion::V2),
+            signing: None,
+            allow_unsigned: true,
+        })
+        .encode(&header(3), &heartbeat());
+        assert!(protocol.decode(&frame::raw_bytes(&unsigned)).is_none());
+    }
+
+    /// 换密钥后就地生效：同一条流不必重建。
+    #[tokio::test]
+    async fn stream_protocol_can_be_replaced_in_place() {
+        let endpoint = SharedEndpoint::bind("test".into(), "127.0.0.1:0").await.unwrap();
+        let link = LinkConfig {
+            version: Some(MavlinkVersion::V2),
+            signing: Some(SigningProfile {
+                secret_key: [5u8; 32],
+                link_id: 0,
+            }),
+            allow_unsigned: false,
+        };
+        let (_rx, _handle) = endpoint.subscribe(1, &link);
+        let signed = FrameProtocol::new(&link).encode(&header(1), &heartbeat());
+        let signed_bytes = frame::raw_bytes(&signed);
+
+        // 换成另一把密钥：旧签名不再被接受。
+        endpoint.update_stream_protocol(
+            1,
+            FrameProtocol::new(&LinkConfig {
+                version: Some(MavlinkVersion::V2),
+                signing: Some(SigningProfile {
+                    secret_key: [6u8; 32],
+                    link_id: 0,
+                }),
+                allow_unsigned: false,
+            }),
+        );
+        let updated = endpoint
+            .streams
+            .read()
+            .unwrap()
+            .get(&1)
+            .map(|state| state.protocol.clone())
+            .expect("stream state");
+        assert!(updated.decode(&signed_bytes).is_none());
+    }
+
+    #[tokio::test]
+    async fn shared_endpoint_sends_mavlink1_when_pinned() {
+        let endpoint = SharedEndpoint::bind("test".into(), "127.0.0.1:0").await.unwrap();
+        let server = endpoint.local_addr().unwrap();
+        let link = LinkConfig {
+            version: Some(MavlinkVersion::V1),
+            signing: None,
+            allow_unsigned: true,
+        };
+        let (mut rx, _handle) = endpoint.subscribe(1, &link);
+        let fc = fake_fc(1, server).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await;
+
+        endpoint.send(&header(255), &heartbeat(), 1).await.unwrap();
+
+        let mut buf = [0u8; RECV_BUF];
+        let (len, _) = tokio::time::timeout(Duration::from_secs(2), fc.recv_from(&mut buf))
+            .await
+            .expect("fc should receive the frame")
+            .unwrap();
+        assert_eq!(buf[0], STX_V1, "pinned MAVLink 1 link must send a V1 frame");
+        let (frame_header, _) = frame::decode_unsigned(&buf[..len]).expect("valid frame");
+        assert_eq!(frame_header.system_id, 255);
+    }
+
+    #[tokio::test]
+    async fn shared_endpoint_signs_outbound_frames() {
+        let endpoint = SharedEndpoint::bind("test".into(), "127.0.0.1:0").await.unwrap();
+        let server = endpoint.local_addr().unwrap();
+        let key = [5u8; 32];
+        let link = LinkConfig {
+            version: Some(MavlinkVersion::V2),
+            signing: Some(SigningProfile {
+                secret_key: key,
+                link_id: 0,
+            }),
+            allow_unsigned: false,
+        };
+        let (mut rx, _handle) = endpoint.subscribe(1, &link);
+        let fc = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let fc_signing = SigningData::from_config(SigningConfig::new(key, 0, true, false));
+        let mut hello = MAVLinkV2MessageRaw::new();
+        hello.serialize_message_for_signing(header(1), &heartbeat());
+        fc_signing.sign_message(&mut hello);
+        fc.send_to(hello.raw_bytes(), server).await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await;
+
+        endpoint.send(&header(255), &heartbeat(), 1).await.unwrap();
+
+        let mut buf = [0u8; RECV_BUF];
+        let (len, _) = tokio::time::timeout(Duration::from_secs(2), fc.recv_from(&mut buf))
+            .await
+            .expect("fc should receive the frame")
+            .unwrap();
+        assert_eq!(buf[0], STX_V2);
+        assert_ne!(
+            buf[2] & ::mavlink::consts::v2::IFLAG_SIGNED,
+            0,
+            "signed link must set IFLAG_SIGNED"
+        );
+        // The frame must verify against the same key.
+        let protocol = FrameProtocol::new(&link);
+        assert!(protocol.decode(&buf[..len]).is_some());
     }
 }

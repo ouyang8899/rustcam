@@ -46,12 +46,6 @@ enum class PlayerState
     STOPPED,
     ERROR_
 };
-enum class RendererType {
-    OPENGL,
-    D3D11,
-    D3D12,
-    VULKAN
-};
 typedef struct PlayerLayout
 {
     int left;
@@ -69,6 +63,12 @@ enum class VideoDecodeType:uint16_t {
     SOFTWARE = 1,
     HARDWARE = 2,
     AUTO = 3,
+};
+enum class VideoRenderType : uint16_t {
+    D3D=1,
+    VULKAN=2,
+    EGL=4,
+    AUTO=7,
 };
 typedef struct Color {
     int r=0;

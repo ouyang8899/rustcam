@@ -1,0 +1,27 @@
+[package]
+name = "rustcam-drone-conformance"
+version = "0.1.0"
+edition = "2021"
+authors = ["RustCam Team"]
+description = "Conformance runner comparing simulated and real flight controllers"
+
+[[bin]]
+name = "rustcam-fc-conformance"
+path = "src/bin/rustcam-fc-conformance.rs"
+
+[dependencies]
+rustcam-drone-fc = { path = "../rustcam-drone-fc" }
+rustcam-drone-proto = { path = "../rustcam-drone-proto" }
+rustcam-drone-core = { path = "../rustcam-drone-core" }
+mavlink = { workspace = true }
+tonic = { workspace = true }
+prost = { workspace = true }
+tokio = { workspace = true }
+tokio-stream = { workspace = true }
+uuid = { workspace = true }
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

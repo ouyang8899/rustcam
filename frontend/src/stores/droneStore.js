@@ -201,8 +201,8 @@ export const useDroneStore = defineStore('drone', {
       }, 500)
     },
 
-    async acquireControl(deviceId, type = 'flight', priority = 10, leaseSeconds = 120) {
-      const control = await api.acquireControl(deviceId, type, priority, leaseSeconds)
+    async acquireControl(deviceId, type = 'flight', priority = 10, leaseSeconds = 120, allowTakeover = true) {
+      const control = await api.acquireControl(deviceId, type, priority, leaseSeconds, allowTakeover)
       const key = `${deviceId}:${type}`
       if (control.granted) {
         this.controls[key] = control

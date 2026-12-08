@@ -903,7 +903,7 @@ mod tests {
         assert_eq!(denied.status, status::REJECTED);
         assert_eq!(denied.code, 403);
 
-        crate::control::acquire(&state, "drone-001", "flight", "alice", 10, 60)
+        crate::control::acquire(&state, "drone-001", "flight", "alice", 10, 60, true)
             .await
             .unwrap();
         let allowed = submit(&state, command("rtl")).await;
@@ -913,7 +913,7 @@ mod tests {
     #[tokio::test]
     async fn goto_into_no_fly_fence_is_rejected() {
         let (state, _rx) = state_with_control(true, true);
-        crate::control::acquire(&state, "drone-001", "flight", "alice", 10, 60)
+        crate::control::acquire(&state, "drone-001", "flight", "alice", 10, 60, true)
             .await
             .unwrap();
         state.fences.insert(
@@ -950,7 +950,7 @@ mod tests {
     #[tokio::test]
     async fn goto_without_coordinates_is_rejected() {
         let (state, _rx) = state_with_control(true, true);
-        crate::control::acquire(&state, "drone-001", "flight", "alice", 10, 60)
+        crate::control::acquire(&state, "drone-001", "flight", "alice", 10, 60, true)
             .await
             .unwrap();
         let reply = submit(&state, command("goto")).await;
@@ -965,7 +965,7 @@ mod tests {
     #[tokio::test]
     async fn out_of_range_coordinates_are_rejected() {
         let (state, _rx) = state_with_control(true, true);
-        crate::control::acquire(&state, "drone-001", "flight", "alice", 10, 60)
+        crate::control::acquire(&state, "drone-001", "flight", "alice", 10, 60, true)
             .await
             .unwrap();
 
@@ -987,7 +987,7 @@ mod tests {
     #[tokio::test]
     async fn out_of_range_altitude_is_rejected() {
         let (state, _rx) = state_with_control(true, true);
-        crate::control::acquire(&state, "drone-001", "flight", "alice", 10, 60)
+        crate::control::acquire(&state, "drone-001", "flight", "alice", 10, 60, true)
             .await
             .unwrap();
 
@@ -1001,7 +1001,7 @@ mod tests {
     #[tokio::test]
     async fn out_of_range_gimbal_angles_are_rejected() {
         let (state, _rx) = state_with_control(true, true);
-        crate::control::acquire(&state, "drone-001", "gimbal", "alice", 10, 60)
+        crate::control::acquire(&state, "drone-001", "gimbal", "alice", 10, 60, true)
             .await
             .unwrap();
 
@@ -1021,7 +1021,7 @@ mod tests {
     #[tokio::test]
     async fn unknown_camera_action_is_rejected() {
         let (state, _rx) = state_with_control(true, true);
-        crate::control::acquire(&state, "drone-001", "gimbal", "alice", 10, 60)
+        crate::control::acquire(&state, "drone-001", "gimbal", "alice", 10, 60, true)
             .await
             .unwrap();
 

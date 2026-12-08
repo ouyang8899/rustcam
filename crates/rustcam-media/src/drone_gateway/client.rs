@@ -17,7 +17,8 @@ use rustcam_drone_proto::control::{
     Geofence as FenceMsg, GeofenceDeleteRequest, GeofenceListRequest, GeofenceUpsertRequest,
     ListAdaptersRequest, PreemptRequest, ReleaseRequest, RenewRequest, Route as RouteMsg,
     RouteDeleteRequest, RouteExecuteRequest, RouteListRequest, RouteWaypoint,
-    SetAdapterEnabledRequest, StateRequest, SubscribeRequest, TelemetryHistoryRequest,
+    SetAdapterEnabledRequest, StateRequest, SubscribeRequest, TakeoverRequest,
+    TelemetryHistoryRequest,
 };
 use rustcam_drone_proto::link::adapter_link_client::AdapterLinkClient;
 use serde::{Deserialize, Serialize};
@@ -201,12 +202,16 @@ pub struct DroneDto {
     pub has_signing_secret: bool,
     /// 是否放行未签名帧（含 MAVLink 1 帧）。
     pub signing_allow_unsigned: bool,
+    /// MAVLink 2 签名链路号（参与签名哈希，两端一致）；0 = 主链路。
+    pub signing_link_id: i32,
     /// MAVLink 协议版本：1 / 2。
     pub mavlink_version: i32,
     /// 该机的 system id。
     pub mavlink_sysid: i32,
     /// 该机的 component id。
     pub mavlink_compid: i32,
+    /// 各角色（camera / gimbal 等）的组件 id。
+    pub mavlink_components: std::collections::HashMap<String, i32>,
 }
 
 /// 一台机载链路实体（adapter）的接入配置。
@@ -353,6 +358,20 @@ pub struct ControlDto {
     pub held: bool,
     /// 抢占成功时为被抢占者（规则 §6.7）。
     pub preempted: String,
+    /// 持有者是否允许他人自动接管。
+    pub allow_takeover: bool,
+    /// 待应答的交接请求。
+    pub pending: Option<ControlPendingDto>,
+    /// 设备层是否仍被本平台独占；与平台层租约无关。
+    pub device_exclusive: bool,
+}
+
+/// 待应答的交接请求。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ControlPendingDto {
+    pub requester: String,
+    pub requested_at_ms: i64,
+    pub expires_at_ms: i64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -439,6 +458,15 @@ pub trait DroneApi: Send + Sync + 'static {
         operator: &str,
         priority: i32,
         lease_seconds: i32,
+        allow_takeover: bool,
+    ) -> Result<ControlDto, DroneApiError>;
+    /// 持有者应答交接请求：decision = yield | reject。
+    async fn respond_takeover(
+        &self,
+        drone_tag: &str,
+        control_type: &str,
+        operator: &str,
+        decision: &str,
     ) -> Result<ControlDto, DroneApiError>;
     /// 续约控制权：只有当前持有人可以续约。
     async fn renew_control(
@@ -599,6 +627,16 @@ impl DroneApi for NoopDroneApi {
         _operator: &str,
         _priority: i32,
         _lease_seconds: i32,
+        _allow_takeover: bool,
+    ) -> Result<ControlDto, DroneApiError> {
+        Err(DroneApiError::unavailable("drone-service 未配置"))
+    }
+    async fn respond_takeover(
+        &self,
+        _drone_tag: &str,
+        _control_type: &str,
+        _operator: &str,
+        _decision: &str,
     ) -> Result<ControlDto, DroneApiError> {
         Err(DroneApiError::unavailable("drone-service 未配置"))
     }
@@ -935,9 +973,11 @@ fn profile_msg(drone: DroneDto, operator: &str) -> ProfileMsg {
         mavlink_addr: drone.mavlink_addr,
         signing_secret: drone.signing_secret,
         signing_allow_unsigned: drone.signing_allow_unsigned,
+        signing_link_id: drone.signing_link_id,
         mavlink_version: drone.mavlink_version,
         mavlink_sysid: drone.mavlink_sysid,
         mavlink_compid: drone.mavlink_compid,
+        mavlink_components: drone.mavlink_components,
         adapter_id: drone.adapter_id,
         drone_tag: drone.drone_tag,
     }
@@ -959,9 +999,11 @@ fn profile_dto(profile: ProfileMsg) -> DroneDto {
         signing_secret: String::new(),
         has_signing_secret: !profile.signing_secret.trim().is_empty(),
         signing_allow_unsigned: profile.signing_allow_unsigned,
+        signing_link_id: profile.signing_link_id,
         mavlink_version: profile.mavlink_version,
         mavlink_sysid: profile.mavlink_sysid,
         mavlink_compid: profile.mavlink_compid,
+        mavlink_components: profile.mavlink_components,
         adapter_id: profile.adapter_id,
         drone_tag: profile.drone_tag,
         ..Default::default()
@@ -1371,6 +1413,7 @@ impl DroneApi for DroneClient {
         operator: &str,
         priority: i32,
         lease_seconds: i32,
+        allow_takeover: bool,
     ) -> Result<ControlDto, DroneApiError> {
         let mut control = self.control.clone();
         let resp = control
@@ -1380,6 +1423,7 @@ impl DroneApi for DroneClient {
                 operator: operator.to_string(),
                 priority,
                 lease_seconds,
+                allow_takeover: Some(allow_takeover),
             })
             .await
             .map_err(|e| map_grpc_status(&e))?
@@ -1394,6 +1438,43 @@ impl DroneApi for DroneClient {
             reason: resp.reason,
             held: true,
             preempted: resp.preempted,
+            allow_takeover: resp.allow_takeover,
+            pending: None,
+            device_exclusive: true,
+        })
+    }
+
+    async fn respond_takeover(
+        &self,
+        drone_tag: &str,
+        control_type: &str,
+        operator: &str,
+        decision: &str,
+    ) -> Result<ControlDto, DroneApiError> {
+        let mut control = self.control.clone();
+        let resp = control
+            .respond_takeover(TakeoverRequest {
+                drone_tag: drone_tag.to_string(),
+                control_type: control_type.to_string(),
+                operator: operator.to_string(),
+                decision: decision.to_string(),
+            })
+            .await
+            .map_err(|e| map_grpc_status(&e))?
+            .into_inner();
+        Ok(ControlDto {
+            drone_tag: resp.drone_tag,
+            control_type: resp.control_type,
+            holder: resp.holder,
+            priority: resp.priority,
+            expire_at_ms: resp.expire_at_ms,
+            granted: resp.granted,
+            reason: resp.reason,
+            held: resp.granted,
+            preempted: resp.preempted,
+            allow_takeover: resp.allow_takeover,
+            pending: None,
+            device_exclusive: true,
         })
     }
 
@@ -1425,6 +1506,9 @@ impl DroneApi for DroneClient {
             reason: resp.reason,
             held: resp.granted,
             preempted: resp.preempted,
+            allow_takeover: resp.allow_takeover,
+            pending: None,
+            device_exclusive: true,
         })
     }
 
@@ -1458,6 +1542,9 @@ impl DroneApi for DroneClient {
             reason: resp.reason,
             held: resp.granted,
             preempted: resp.preempted,
+            allow_takeover: resp.allow_takeover,
+            pending: None,
+            device_exclusive: true,
         })
     }
 
@@ -1517,11 +1604,24 @@ impl DroneApi for DroneClient {
                 reason: lease.reason,
                 held: resp.held,
                 preempted: lease.preempted,
+                allow_takeover: lease.allow_takeover,
+                pending: resp.pending.map(|p| ControlPendingDto {
+                    requester: p.requester,
+                    requested_at_ms: p.requested_at_ms,
+                    expires_at_ms: p.expires_at_ms,
+                }),
+                device_exclusive: resp.device_exclusive,
             }),
             None => Ok(ControlDto {
                 drone_tag: drone_tag.to_string(),
                 control_type: control_type.to_string(),
                 held: false,
+                pending: resp.pending.map(|p| ControlPendingDto {
+                    requester: p.requester,
+                    requested_at_ms: p.requested_at_ms,
+                    expires_at_ms: p.expires_at_ms,
+                }),
+                device_exclusive: resp.device_exclusive,
                 ..Default::default()
             }),
         }

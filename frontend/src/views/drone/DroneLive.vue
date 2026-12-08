@@ -162,6 +162,10 @@
           <div class="control-hint" v-if="control?.held">
             优先级 P{{ control.priority }} · 剩余租约 {{ leaseRemain }}s
             <span v-if="control.expire_at_ms"> · {{ formatTime(control.expire_at_ms) }} 到期</span>
+            <el-tag v-if="control.allow_takeover === false" type="warning" size="small">禁止自动接管</el-tag>
+            <el-tooltip v-if="control.device_exclusive === false" :content="DEVICE_EXCLUSIVE_WARNING" placement="top">
+              <el-tag type="danger" size="small">非独占</el-tag>
+            </el-tooltip>
           </div>
           <div class="control-hint" v-else>飞行指令前需要先申请控制权</div>
         </div>
@@ -239,6 +243,7 @@
 
     <LeaseDialog
       v-model="leaseDialogVisible"
+      v-model:allow-takeover="allowTakeover"
       :drone-tag="selectedId"
       :drone-name="selected?.name || selectedId"
       :default-seconds="leaseSeconds"
@@ -254,7 +259,7 @@ import { ElMessageBox } from 'element-plus'
 import { Aim, Refresh } from '@element-plus/icons-vue'
 import { useDroneStore } from '../../stores/droneStore'
 import { useToast } from '../../composables/useToast'
-import { DEFAULT_LEASE_SECONDS } from '../../utils/droneLease'
+import { DEFAULT_LEASE_SECONDS, DEVICE_EXCLUSIVE_WARNING } from '../../utils/droneLease'
 import { droneVideoAvailability } from '../../utils/droneVideo.js'
 import CesiumGlobe from '../../components/drone/CesiumGlobe.vue'
 import Map2D from '../../components/drone/Map2D.vue'
@@ -278,6 +283,7 @@ const gotoForm = reactive({ lat: 31.2304, lon: 121.4737, alt: 30 })
 const gimbal = reactive({ pitch: -30, yaw: 0 })
 const bodyYaw = ref(0)
 const leaseSeconds = ref(DEFAULT_LEASE_SECONDS)
+const allowTakeover = ref(true)
 const leaseDialogVisible = ref(false)
 
 const selected = computed(() =>
@@ -611,7 +617,7 @@ function acquire() {
 
 async function onLeaseConfirm(seconds) {
   leaseSeconds.value = seconds
-  const res = await store.acquireControl(selectedId.value, 'flight', 10, seconds)
+  const res = await store.acquireControl(selectedId.value, 'flight', 10, seconds, allowTakeover.value)
   if (!res?.granted) {
     toast.warning(res?.reason || '控制权被占用')
   } else {

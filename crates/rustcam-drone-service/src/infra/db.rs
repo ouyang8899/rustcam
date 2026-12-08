@@ -27,12 +27,16 @@ pub struct DeviceLinkRow {
     /// 签名密钥（`v1:<hex>` 密文）；未配置密钥的机按"不需要签名"处理
     pub signing_secret: String,
     pub signing_allow_unsigned: bool,
+    /// MAVLink 2 签名链路号（参与签名哈希，两端一致）；0 = 主链路。
+    pub signing_link_id: i32,
     /// MAVLink 协议版本：1 / 2（版本 1 没有签名字段）
     pub mavlink_version: i32,
     /// 飞控 system id；adapter 侧据此填 target_system
     pub mavlink_sysid: i32,
     /// 飞控 component id；adapter 侧据此填 target_component
     pub mavlink_compid: i32,
+    /// 各角色的组件 id（JSON 文本，对应 `jsonb` 列）；目标组件写在消息体里
+    pub mavlink_components: String,
     pub adapter_id: String,
     /// 链路身份的传输族（tcp / udp / serial），由地址归一化而来
     pub link_family: String,
@@ -186,9 +190,11 @@ impl DroneDb {
             &row.mavlink_addr,
             &row.signing_secret,
             row.signing_allow_unsigned,
+            row.signing_link_id,
             row.mavlink_version,
             row.mavlink_sysid,
             row.mavlink_compid,
+            &row.mavlink_components,
             &row.link_family,
             &row.link_endpoint,
             row.fc_sysid,
@@ -618,6 +624,8 @@ mod tests {
         assert!(sql.contains("mavlink_version"));
         assert!(sql.contains("mavlink_sysid"));
         assert!(sql.contains("mavlink_compid"));
+        assert!(sql.contains("signing_link_id"));
+        assert!(sql.contains("mavlink_components"));
         assert!(sql.contains("CREATE INDEX IF NOT EXISTS idx_drone_device_adapter_id"));
         // 机载链路实体表与协议中立的链路身份列。
         assert!(sql.contains("CREATE TABLE IF NOT EXISTS drone_adapter"));
@@ -646,9 +654,11 @@ mod tests {
             mavlink_addr: "udpin:10.88.0.2:14540".into(),
             signing_secret: String::new(),
             signing_allow_unsigned: true,
+            signing_link_id: 0,
             mavlink_version: 2,
             mavlink_sysid: 1,
             mavlink_compid: 1,
+            mavlink_components: "{}".into(),
             adapter_id: "adapter-1".into(),
             link_family: "udp".into(),
             link_endpoint: "14540".into(),

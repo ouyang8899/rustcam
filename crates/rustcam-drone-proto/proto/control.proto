@@ -10,6 +10,7 @@ service ControlService {
   rpc RenewControl   (RenewRequest)   returns (Lease);
   rpc ForceReleaseControl (ForceReleaseRequest) returns (ReleaseReply);
   rpc GetControlState(StateRequest)   returns (StateReply);
+  rpc RespondTakeover(TakeoverRequest) returns (Lease);
   rpc SendCommand    (common.Command) returns (common.CommandReply);
 }
 
@@ -59,6 +60,8 @@ message AcquireRequest {
   string operator = 3;
   int32  priority = 4;
   int32  lease_seconds = 5;
+  // 本次持有是否允许他人自动接管。缺省(未设置) = 允许，与历史行为一致。
+  optional bool allow_takeover = 6;
 }
 
 message ReleaseRequest {
@@ -102,6 +105,24 @@ message Lease {
   string preempted = 6;
   bool   granted = 7;
   string reason = 8;
+  // 持有者是否允许他人自动接管。
+  bool   allow_takeover = 9;
+}
+
+// 持有者对交接请求的应答。
+message TakeoverRequest {
+  string drone_tag = 1;
+  string control_type = 2;
+  string operator = 3;
+  string decision = 4;        // yield: 让出控制权；reject: 维持原状
+}
+
+// 当前待应答的交接请求。
+message PendingTakeover {
+  string requester = 1;
+  int64  requested_at_ms = 2;
+  int64  expires_at_ms = 3;
+  bool   allow_takeover = 4;
 }
 
 message StateRequest {
@@ -112,6 +133,9 @@ message StateRequest {
 message StateReply {
   bool held = 1;
   Lease lease = 2;
+  PendingTakeover pending = 3;
+  // 设备层是否仍被本平台独占；与平台层租约无关。
+  bool device_exclusive = 4;
 }
 
 message DeviceRequest {
@@ -213,6 +237,9 @@ message DroneProfile {
   int32 mavlink_sysid = 18;          // 该机的 system id；默认 1
   int32 mavlink_compid = 19;         // 该机的 component id；默认 1
   string adapter_id = 20;            // 该机归属的 adapter（决定谁拿到分配）；空 = 未归属
+  int32 signing_link_id = 21;        // 该机的签名链路号；0 = 主链路
+  // 该机各角色的组件 id（"camera" / "gimbal" 等）；空 = 用 MAVLink 标准值
+  map<string, int32> mavlink_components = 22;
 }
 
 message DroneProfileList { repeated DroneProfile profiles = 1; }

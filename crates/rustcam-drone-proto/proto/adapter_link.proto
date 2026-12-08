@@ -53,6 +53,9 @@ message DeviceAssignment {
   int32 mavlink_version = 5; // 该机的 MAVLink 协议版本：1 / 2；adapter 按此固定收发版本
   int32 mavlink_sysid = 6;   // 该机的 system id；adapter 用作出站 target_system
   int32 mavlink_compid = 7;  // 该机的 component id；adapter 用作出站 target_component
+  int32 signing_link_id = 8; // 该机的签名链路号；参与签名哈希，两端必须一致；0 = 主链路
+  // 角色 → 组件 id（"camera" / "gimbal" 等）；adapter 按命令种类选目标组件
+  map<string, int32> mavlink_components = 9;
 }
 
 message RegisterAck {

@@ -806,7 +806,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
 dependencies = [
  "quote",
- "syn 3.0.9",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -2232,6 +2232,7 @@ dependencies = [
  "futures",
  "memchr",
  "serialport",
+ "sha2 0.11.2",
  "tokio",
  "tokio-serial",
 ]
@@ -3799,6 +3800,7 @@ dependencies = [
  "mavlink",
  "prost",
  "rustcam-drone-core",
+ "rustcam-drone-fc",
  "rustcam-drone-proto",
  "serde",
  "serde_json",
@@ -3807,6 +3809,27 @@ dependencies = [
  "tokio-stream",
  "tonic",
  "tracing",
+]
+
+[[package]]
+name = "rustcam-drone-conformance"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "mavlink",
+ "prost",
+ "rustcam-drone-core",
+ "rustcam-drone-fc",
+ "rustcam-drone-proto",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-stream",
+ "toml",
+ "tonic",
+ "tracing",
+ "tracing-subscriber",
+ "uuid 1.29.0",
 ]
 
 [[package]]
@@ -3822,6 +3845,15 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "uuid 1.29.0",
+]
+
+[[package]]
+name = "rustcam-drone-fc"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "mavlink",
+ "rustcam-drone-core",
 ]
 
 [[package]]
@@ -3880,7 +3912,10 @@ dependencies = [
  "anyhow",
  "chrono",
  "mavlink",
+ "rustcam-drone-fc",
+ "serde",
  "tokio",
+ "toml",
  "tracing",
  "tracing-subscriber",
 ]
@@ -4398,6 +4433,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha2"
+version = "0.11.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5b0e5c7d67bc53f435386b2130fdc900488c5703770f6d8a4633060e34288a27"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.3.1",
+ "digest 0.11.3",
+]
+
+[[package]]
 name = "sharded-slab"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4686,7 +4732,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

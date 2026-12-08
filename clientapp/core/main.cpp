@@ -12,7 +12,7 @@
 #include "ThemeStyle.h"
 #include "bridge_player/include/core/app_logger.h"
 #include "bridge_player/include/core/global_context.h"
-
+#include <QtGui/qopengl.h>
 #if defined(Q_OS_WIN)
     #include <windows.h>
     #include <io.h>
@@ -70,6 +70,23 @@ int main(int argc, char* argv[])
 {
     // CEF 已拆分为独立进程 rustcam-browser（见 clientapp/browser/）。
     // 本进程不再加载 libcef.dll，也不做 CEF 子进程分发。
+
+
+#ifdef QT_OPENGL_ES_2
+    printf("QT_OPENGL_ES_2 defined\n");
+#else
+    printf("QT_OPENGL_ES_2 NOT defined (desktop GL)\n");
+#endif
+#ifdef QT_OPENGL_ES_3
+    printf("QT_OPENGL_ES_3 defined → Qt includes <GLES3/gl3.h>\n");
+#else
+    printf("QT_OPENGL_ES_3 NOT defined → Qt only includes <GLES2/gl2.h>\n");
+#endif
+#ifdef GL_R8
+    printf("GL_R8 visible\n");
+#else
+    printf("GL_R8 NOT visible\n");
+#endif
 
 #if defined(Q_OS_WIN)
     forceConsole();

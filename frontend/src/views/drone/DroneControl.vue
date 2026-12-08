@@ -33,9 +33,17 @@
         </el-table-column>
         <el-table-column label="类型" prop="control_type" width="90" />
         <el-table-column label="持有人" prop="holder" min-width="120" />
+        <el-table-column label="设备层排他" width="130">
+          <template #default="{ row }">
+            <el-tag v-if="row.device_exclusive" type="success" size="small">本平台独占</el-tag>
+            <el-tooltip v-else :content="DEVICE_EXCLUSIVE_WARNING" placement="top">
+              <el-tag type="danger" size="small">非独占</el-tag>
+            </el-tooltip>
+          </template>
+        </el-table-column>
         <el-table-column label="优先级" prop="priority" width="90" />
         <el-table-column label="剩余租约(s)" prop="remain" width="110" />
-        <el-table-column label="操作" width="220">
+        <el-table-column label="操作" width="300">
           <template #default="{ row }">
             <el-button
               size="small"
@@ -60,6 +68,21 @@
             >
               释放
             </el-button>
+            <el-button
+              v-if="row.pending && row.granted"
+              size="small"
+              type="warning"
+              @click="respond(row, 'yield')"
+            >
+              让出
+            </el-button>
+            <el-button
+              v-if="row.pending && row.granted"
+              size="small"
+              @click="respond(row, 'reject')"
+            >
+              拒绝
+            </el-button>
           </template>
         </el-table-column>
       </el-table>
@@ -79,6 +102,7 @@
 
     <LeaseDialog
       v-model="leaseDialogVisible"
+      v-model:allow-takeover="allowTakeover"
       :drone-tag="pendingRow?.drone_tag || ''"
       :drone-name="pendingRow?.name || ''"
       :title="pendingMode === 'preempt' ? '抢占控制权' : '申请控制权'"
@@ -94,8 +118,8 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { Refresh } from '@element-plus/icons-vue'
 import { useDroneStore } from '../../stores/droneStore'
-import { preemptControl } from '../../api/drone'
-import { DEFAULT_LEASE_SECONDS } from '../../utils/droneLease'
+import { preemptControl, respondTakeover } from '../../api/drone'
+import { DEFAULT_LEASE_SECONDS, DEVICE_EXCLUSIVE_WARNING } from '../../utils/droneLease'
 import LeaseDialog from '../../components/drone/LeaseDialog.vue'
 import { useToast } from '../../composables/useToast'
 import PageView from '../../components/common/PageView.vue'
@@ -112,6 +136,7 @@ const loading = ref(false)
 const now = ref(Date.now())
 const leaseSeconds = ref(DEFAULT_LEASE_SECONDS)
 const leaseDialogVisible = ref(false)
+const allowTakeover = ref(true)
 /** @type {import('vue').Ref<any>} */
 const pendingRow = ref(null)
 /** @type {import('vue').Ref<'acquire' | 'preempt'>} */
@@ -133,6 +158,9 @@ const rows = computed(() => {
       remain,
       held: !!control?.held,
       granted: !!control?.granted,
+      // 设备层排他状态：与平台层租约无关，独立呈现
+      device_exclusive: control?.device_exclusive !== false,
+      pending: control?.pending || null,
     }
   })
 })
@@ -145,15 +173,27 @@ const pagedRows = computed(() => {
 })
 
 let timer = null
+let pollCount = 0
 onMounted(() => {
   timer = setInterval(() => {
     now.value = Date.now()
+    // 交接请求不会经 WebSocket 推送，持有者要靠轮询看到「让出/拒绝」按钮。
+    pollCount += 1
+    if (pollCount % 5 === 0) {
+      pollControlStates()
+    }
   }, 1000)
   refresh()
 })
 onUnmounted(() => {
   if (timer) clearInterval(timer)
 })
+
+async function pollControlStates() {
+  for (const d of store.drones) {
+    await store.fetchControl(d.drone_tag, 'flight')
+  }
+}
 
 async function refresh() {
   loading.value = true
@@ -191,11 +231,27 @@ async function onLeaseConfirm(seconds) {
     await store.fetchControl(row.drone_tag, 'flight')
     return
   }
-  const res = await store.acquireControl(row.drone_tag, 'flight', 10, seconds)
+  const res = await store.acquireControl(row.drone_tag, 'flight', 10, seconds, allowTakeover.value)
   if (!res?.granted) {
     toast.warning(res?.reason || '控制权被占用')
   } else {
     toast.success(`已获得控制权，${Math.round(seconds / 60)} 分钟后到期`)
+  }
+  await store.fetchControl(row.drone_tag, 'flight')
+}
+
+async function respond(row, decision) {
+  const res = await respondTakeover(row.drone_tag, 'flight', decision)
+  if (decision === 'yield') {
+    if (res?.granted) {
+      toast.success('已让出控制权')
+    } else {
+      toast.warning(res?.reason || '让出失败')
+    }
+  } else if (res?.reason === 'rejected') {
+    toast.info('已拒绝交接请求')
+  } else {
+    toast.warning(res?.reason || '应答失败')
   }
   await store.fetchControl(row.drone_tag, 'flight')
 }

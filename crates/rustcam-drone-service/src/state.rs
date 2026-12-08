@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -41,6 +41,13 @@ pub struct DeviceEntry {
     pub last_ts_ms: i64,
     /// adapter 实测的飞控唯一标识（`AUTOPILOT_VERSION.uid`）；空 = 未上报。
     pub unique_id: String,
+    /// 设备层是否仍被本平台独占。
+    ///
+    /// 这是**独立于平台层租约**的事实：它由外部 GCS 检测驱动，
+    /// 而非由控制权仲裁推导。签名是准入不是授权，真正的排他依赖链路独占。
+    pub device_exclusive: bool,
+    /// 检测到的外部 GCS 描述（sysid/compid）。
+    pub external_gcs: Vec<String>,
 }
 
 impl DeviceEntry {
@@ -55,6 +62,8 @@ impl DeviceEntry {
             last_seq: 0,
             last_ts_ms: 0,
             unique_id: String::new(),
+            device_exclusive: true,
+            external_gcs: Vec::new(),
         }
     }
 }
@@ -97,6 +106,9 @@ pub struct DroneProfileRecord {
     /// 是否放行未签名帧（含 MAVLink 1 帧）；仅在有密钥时生效。
     #[serde(default = "default_true")]
     pub signing_allow_unsigned: bool,
+    /// MAVLink 2 签名链路号（参与签名哈希，两端一致）；0 = 主链路。
+    #[serde(default)]
+    pub signing_link_id: i32,
     /// MAVLink 协议版本：1 / 2。版本 1 不能签名（MAVLink 1 帧无签名字段）。
     #[serde(default = "default_mavlink_version")]
     pub mavlink_version: i32,
@@ -106,6 +118,9 @@ pub struct DroneProfileRecord {
     /// 该机的 component id（飞控组件，通常 `MAV_COMP_ID_AUTOPILOT1` = 1）。
     #[serde(default = "default_mavlink_address")]
     pub mavlink_compid: i32,
+    /// 各角色（camera / gimbal 等）的组件 id；目标组件写在消息体里。
+    #[serde(default)]
+    pub mavlink_components: BTreeMap<String, i32>,
     /// 该机归属的 adapter（决定谁拿到分配）；空 = 未归属。
     #[serde(default)]
     pub adapter_id: String,
@@ -151,9 +166,11 @@ impl DroneProfileRecord {
             mavlink_addr: String::new(),
             signing_secret: String::new(),
             signing_allow_unsigned: default_true(),
+            signing_link_id: 0,
             mavlink_version: default_mavlink_version(),
             mavlink_sysid: default_mavlink_address(),
             mavlink_compid: default_mavlink_address(),
+            mavlink_components: BTreeMap::new(),
             adapter_id: String::new(),
             link_family: String::new(),
             link_endpoint: String::new(),
@@ -285,6 +302,14 @@ pub struct FenceDebounce {
     pub alerting: bool,
 }
 
+/// 控制权租约的默认接管策略：允许他人自动接管。
+///
+/// 存量快照反序列化时缺少该字段必须落回此值，
+/// 否则重启后已有租约会意外变成「禁止接管」。
+pub fn default_allow_takeover() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LeaseRecord {
     pub drone_tag: String,
@@ -292,6 +317,24 @@ pub struct LeaseRecord {
     pub holder: String,
     pub priority: i32,
     pub expire_at_ms: i64,
+    /// 持有者是否允许他人自动接管。
+    ///
+    /// true  = 他人申请时直接授予并转移（对应 MAVLink operator control 规范里的
+    ///         GCS_CONTROL_STATUS_FLAGS_TAKEOVER_ALLOWED）
+    /// false = 他人申请被拒，转入交接协商
+    ///
+    /// 这**不是锁**：优先级抢占路径无视此标志。
+    #[serde(default = "default_allow_takeover")]
+    pub allow_takeover: bool,
+}
+
+/// 进程内的交接请求（Redis 不可用时的降级协商）。
+#[derive(Clone, Debug)]
+pub struct PendingTakeover {
+    pub requester: String,
+    pub priority: i32,
+    pub expires_at_ms: i64,
+    pub allow_takeover: bool,
 }
 
 /// 正在执行的航线任务：用于多机空域冲突检查。
@@ -324,6 +367,8 @@ pub struct DroneState {
     pub fences: Arc<DashMap<String, FenceRecord>>,
     /// 控制权租约（Redis 为权威源时这里是本地缓存）。
     pub leases: Arc<DashMap<String, LeaseRecord>>,
+    /// 进程内交接请求（Redis 不可用时的降级协商），键与控制权租约一致。
+    pub pending: Arc<DashMap<String, PendingTakeover>>,
     /// 正在执行的航线任务（drone_tag → 任务），用于同空域互斥。
     pub active_missions: Arc<DashMap<String, ActiveMission>>,
     /// 任务注册/冲突检查的临界区锁。
@@ -379,6 +424,7 @@ impl DroneState {
             routes: Arc::new(DashMap::new()),
             fences: Arc::new(DashMap::new()),
             leases: Arc::new(DashMap::new()),
+            pending: Arc::new(DashMap::new()),
             active_missions: Arc::new(DashMap::new()),
             mission_lock: Arc::new(Mutex::new(())),
             lease_lock: Arc::new(Mutex::new(())),
@@ -446,10 +492,7 @@ impl DroneState {
 
     /// 归档队列发送端；`None` = 未启用归档。
     pub fn archive_tx(&self) -> Option<mpsc::Sender<crate::archive::ArchiveEvent>> {
-        self.archive_tx
-            .lock()
-            .ok()
-            .and_then(|guard| guard.clone())
+        self.archive_tx.lock().ok().and_then(|guard| guard.clone())
     }
 
     /// 从 PostgreSQL 载入航线/围栏；数据库为空时把现有 JSON 数据回填入库。
@@ -673,7 +716,9 @@ impl DroneState {
         };
         let matched: Vec<Telemetry> = samples
             .iter()
-            .filter(|t| (start_ms <= 0 || t.ts_ms >= start_ms) && (end_ms <= 0 || t.ts_ms <= end_ms))
+            .filter(|t| {
+                (start_ms <= 0 || t.ts_ms >= start_ms) && (end_ms <= 0 || t.ts_ms <= end_ms)
+            })
             .cloned()
             .collect();
         if matched.len() <= limit {
@@ -830,5 +875,22 @@ mod tests {
         });
         assert_eq!(state.recent_audits("d1", 10).len(), 1);
         assert_eq!(state.recent_audits("d2", 10).len(), 0);
+    }
+
+    #[test]
+    fn lease_allow_takeover_defaults_to_true_when_absent() {
+        let json = r#"{"drone_tag":"d1","control_type":"flight","holder":"alice","priority":10,"expire_at_ms":123}"#;
+        let lease: LeaseRecord = serde_json::from_str(json).expect("should deserialize");
+        assert!(
+            lease.allow_takeover,
+            "存量快照缺少该字段时必须按允许接管处理"
+        );
+    }
+
+    #[test]
+    fn lease_allow_takeover_can_be_false() {
+        let json = r#"{"drone_tag":"d1","control_type":"flight","holder":"alice","priority":10,"expire_at_ms":123,"allow_takeover":false}"#;
+        let lease: LeaseRecord = serde_json::from_str(json).expect("should deserialize");
+        assert!(!lease.allow_takeover, "显式 false 必须被保留");
     }
 }

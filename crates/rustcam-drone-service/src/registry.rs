@@ -332,6 +332,7 @@ impl Registry {
             mavlink_addr,
             signing_secret: self.decrypt_secret(&row.signing_secret),
             allow_unsigned: row.signing_allow_unsigned,
+            signing_link_id: row.signing_link_id,
             mavlink_version: row.mavlink_version,
             mavlink_sysid: if row.fc_sysid > 0 {
                 row.fc_sysid
@@ -339,6 +340,7 @@ impl Registry {
                 row.mavlink_sysid
             },
             mavlink_compid: row.mavlink_compid,
+            mavlink_components: serde_json::from_str(&row.mavlink_components).unwrap_or_default(),
         }
     }
 
@@ -518,9 +520,11 @@ mod tests {
             mavlink_addr: format!("udpin:127.0.0.1:14540:{drone_tag}"),
             signing_secret: String::new(),
             signing_allow_unsigned: true,
+            signing_link_id: 0,
             mavlink_version: 2,
             mavlink_sysid: 1,
             mavlink_compid: 1,
+            mavlink_components: "{}".into(),
             adapter_id: adapter_id.into(),
             link_family: "udp".into(),
             link_endpoint: "14540".into(),

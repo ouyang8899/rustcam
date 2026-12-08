@@ -1,8 +1,10 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rustcam_drone_core::reconnect::Backoff;
+use rustcam_drone_fc::components::ComponentTable;
+use rustcam_drone_fc::link::LinkConfig;
 use rustcam_drone_proto::common::CommandReply;
 use rustcam_drone_proto::link::adapter_link_client::AdapterLinkClient;
 use rustcam_drone_proto::link::adapter_message::Payload;
@@ -12,6 +14,7 @@ use rustcam_drone_proto::link::{
 };
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc;
+use tokio::sync::watch;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::Endpoint;
 
@@ -206,7 +209,20 @@ async fn serve(cfg: &AdapterConfig, ledger: Arc<CommandLedger>) -> anyhow::Resul
     let endpoints = EndpointRegistry::new();
     // 当前生效的分配：平台下发全量快照后与它做差量。
     let mut tracker = AssignmentTracker::new(&[]);
-    let result = run_session(cfg, &mut inbound, tx.clone(), &pool, &endpoints, &mut tracker, ledger).await;
+    // 会话存活信号：链路守护靠它知道"会话已结束"，不再重试。
+    let (session_tx, session_rx) = watch::channel(true);
+    let result = run_session(
+        cfg,
+        &mut inbound,
+        tx.clone(),
+        &pool,
+        &endpoints,
+        &mut tracker,
+        ledger,
+        session_rx,
+    )
+    .await;
+    let _ = session_tx.send(false);
     pool.close();
     result
 }
@@ -219,16 +235,28 @@ async fn run_session(
     endpoints: &EndpointRegistry,
     tracker: &mut AssignmentTracker,
     ledger: Arc<CommandLedger>,
+    session_rx: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     loop {
         let message = inbound.message().await?;
         let Some(msg) = message else {
             return Ok(());
         };
-        handle_service_message(msg, cfg, &tx, pool, endpoints, tracker, &ledger).await?;
+        handle_service_message(
+            msg,
+            cfg,
+            &tx,
+            pool,
+            endpoints,
+            tracker,
+            &ledger,
+            &session_rx,
+        )
+        .await?;
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_service_message(
     msg: ServiceMessage,
     cfg: &AdapterConfig,
@@ -237,6 +265,7 @@ async fn handle_service_message(
     endpoints: &EndpointRegistry,
     tracker: &mut AssignmentTracker,
     ledger: &Arc<CommandLedger>,
+    session_rx: &watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     match msg.payload {
         Some(service_message::Payload::RegisterAck(ack)) => {
@@ -267,7 +296,15 @@ async fn handle_service_message(
 
             // 按平台分配的端点逐条建链；单架建链失败只跳过该机（平台侧显示离线），
             // 不中断整场会话——一个 adapter 可能带多架机，一架失败不能让其余全部掉线。
-            let connected = connect_assignments(cfg, tx, pool, endpoints, &ack.assignments).await;
+            let connected = connect_assignments(
+                cfg,
+                tx,
+                pool,
+                endpoints,
+                &ack.assignments,
+                session_rx.clone(),
+            )
+            .await;
             tracing::info!(
                 assigned = ack.assignments.len(),
                 connected,
@@ -296,6 +333,7 @@ async fn handle_service_message(
                 tx,
                 pool,
                 endpoints,
+                session_rx.clone(),
             )
             .await;
             tracing::info!(
@@ -363,10 +401,11 @@ async fn connect_assignments(
     pool: &Arc<FcPool>,
     endpoints: &EndpointRegistry,
     assignments: &[rustcam_drone_proto::link::DeviceAssignment],
+    session_rx: watch::Receiver<bool>,
 ) -> usize {
     let mut connected = 0usize;
     for assignment in assignments {
-        match connect_assignment(cfg, tx, pool, endpoints, assignment).await {
+        match connect_assignment(cfg, tx, pool, endpoints, assignment, session_rx.clone()).await {
             Ok(()) => connected += 1,
             Err(e) => {
                 tracing::warn!(
@@ -401,11 +440,158 @@ async fn connect_assignment(
     pool: &Arc<FcPool>,
     endpoints: &EndpointRegistry,
     assignment: &rustcam_drone_proto::link::DeviceAssignment,
+    session_rx: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
-    let fc = open_assignment(cfg, tx, endpoints, assignment).await?;
-    pool.insert(&assignment.drone_tag, fc.clone());
-    spawn_link_forwarders(tx.clone(), fc);
+    let fc = open_assignment(cfg, endpoints, assignment).await?;
+    attach_link(cfg, tx, pool, endpoints, assignment, fc, session_rx);
     Ok(())
+}
+
+/// 挂上转发器与链路守护，并把链路放进池子。
+fn attach_link(
+    cfg: &AdapterConfig,
+    tx: &mpsc::Sender<AdapterMessage>,
+    pool: &Arc<FcPool>,
+    endpoints: &EndpointRegistry,
+    assignment: &rustcam_drone_proto::link::DeviceAssignment,
+    fc: FlightController,
+    session_rx: watch::Receiver<bool>,
+) {
+    spawn_link_forwarders(tx.clone(), fc.clone());
+    pool.insert(&assignment.drone_tag, fc.clone());
+    spawn_link_supervisor(cfg, tx, pool, endpoints, assignment, fc, session_rx);
+}
+
+/// 起链路守护任务：读循环结束时重建该机链路。
+fn spawn_link_supervisor(
+    cfg: &AdapterConfig,
+    tx: &mpsc::Sender<AdapterMessage>,
+    pool: &Arc<FcPool>,
+    endpoints: &EndpointRegistry,
+    assignment: &rustcam_drone_proto::link::DeviceAssignment,
+    fc: FlightController,
+    session_rx: watch::Receiver<bool>,
+) {
+    tokio::spawn(supervise_link(
+        cfg.clone(),
+        tx.clone(),
+        pool.clone(),
+        endpoints.clone(),
+        assignment.clone(),
+        fc,
+        session_rx,
+    ));
+}
+
+/// 守护一条飞控链路：读循环结束（链路断了）时重建该机链路。
+///
+/// `closed` 与 `shutdown` 是两件事：shutdown 是上层主动关闭（会话结束、重配），
+/// closed 是读循环自己结束了——TCP / 串口链路断开会走到这里。
+/// UDP 监听的对端消失不会让读循环结束，所以 UDP 链路的守护只是空转。
+async fn supervise_link(
+    cfg: AdapterConfig,
+    tx: mpsc::Sender<AdapterMessage>,
+    pool: Arc<FcPool>,
+    endpoints: EndpointRegistry,
+    assignment: rustcam_drone_proto::link::DeviceAssignment,
+    fc: FlightController,
+    mut session_rx: watch::Receiver<bool>,
+) {
+    let drone_tag = assignment.drone_tag.clone();
+    let mut current = Some(fc);
+    loop {
+        let (mut closed_rx, mut shutdown_rx) = match current.as_ref() {
+            Some(fc) => (fc.subscribe_closed(), fc.subscribe_shutdown()),
+            None => return,
+        };
+        loop {
+            tokio::select! {
+                _ = fc::wait_shutdown(&mut shutdown_rx) => return,
+                changed = closed_rx.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    if *closed_rx.borrow() {
+                        break;
+                    }
+                }
+                changed = session_rx.changed() => {
+                    if changed.is_err() || !*session_rx.borrow() {
+                        return;
+                    }
+                }
+            }
+        }
+        // 主动关闭的链路不算断链。
+        if *shutdown_rx.borrow() || !*session_rx.borrow() {
+            return;
+        }
+
+        tracing::warn!(
+            drone_tag = %drone_tag,
+            "[Adapter] flight controller link lost, rebuilding"
+        );
+        // 关旧链并释放它：端口与串口被旧链占着时新链绑不上。
+        pool.remove(&drone_tag);
+        drop(current.take());
+
+        let mut backoff = Backoff::from_secs_jittered(
+            cfg.reconnect_min_secs,
+            cfg.reconnect_max_secs,
+            0.2,
+        );
+        let rebuilt = loop {
+            if !*session_rx.borrow() {
+                return;
+            }
+            match open_assignment(&cfg, &endpoints, &assignment).await {
+                Ok(fc) => break fc,
+                Err(e) => {
+                    tracing::warn!(
+                        drone_tag = %drone_tag,
+                        error = %e,
+                        "[Adapter] flight controller link rebuild failed"
+                    );
+                    tokio::time::sleep(backoff.next_delay()).await;
+                }
+            }
+        };
+        spawn_link_forwarders(tx.clone(), rebuilt.clone());
+        pool.insert(&drone_tag, rebuilt.clone());
+        current = Some(rebuilt);
+    }
+}
+
+/// 平台分配的组件表：角色 → 组件 id。
+///
+/// 目标组件写在消息体里，一条链路可发往机上的多个组件（飞控、相机、云台）。
+fn component_table(assignment: &rustcam_drone_proto::link::DeviceAssignment) -> ComponentTable {
+    let explicit: BTreeMap<String, i32> = assignment
+        .mavlink_components
+        .iter()
+        .map(|(role, id)| (role.clone(), *id))
+        .collect();
+    ComponentTable::new(&explicit, assignment.mavlink_compid)
+}
+
+/// 平台分配的链路参数（版本 / 签名）。
+fn link_config_of(
+    assignment: &rustcam_drone_proto::link::DeviceAssignment,
+) -> anyhow::Result<LinkConfig> {
+    let drone_tag = &assignment.drone_tag;
+    let signing_link_id = u8::try_from(assignment.signing_link_id).map_err(|_| {
+        anyhow::anyhow!(
+            "invalid signing link id `{}` for `{drone_tag}`",
+            assignment.signing_link_id
+        )
+    })?;
+    LinkConfig::from_assignment(
+        assignment.mavlink_version,
+        &assignment.signing_secret,
+        signing_link_id,
+        assignment.allow_unsigned,
+    )
+    .map_err(|e| anyhow::anyhow!("invalid link parameters for `{drone_tag}`: {e}"))
 }
 
 /// 建立一条飞控链路（不入池、不起转发）。
@@ -414,22 +600,41 @@ async fn connect_assignment(
 /// 其余走独占连接（tcp / serial / udpout）。
 async fn open_assignment(
     cfg: &AdapterConfig,
-    tx: &mpsc::Sender<AdapterMessage>,
     endpoints: &EndpointRegistry,
     assignment: &rustcam_drone_proto::link::DeviceAssignment,
 ) -> anyhow::Result<FlightController> {
     let drone_tag = assignment.drone_tag.clone();
     let sysid = assignment.mavlink_sysid as u8;
     let compid = assignment.mavlink_compid as u8;
+    let link = link_config_of(assignment)?;
+    let components = component_table(assignment);
 
     // `udpin` + 非零 sysid 走共享端口：同一端口按 sysid 分派给多架飞控。
     let connected = match shared_target(&assignment.mavlink_addr) {
         Some((key, target)) if sysid > 0 => {
             let endpoint = endpoints.get_or_bind(key, &target).await?;
-            FlightController::connect_shared(endpoint, sysid, &drone_tag, compid, cfg).await
+            FlightController::connect_shared(
+                endpoint,
+                sysid,
+                &drone_tag,
+                compid,
+                &link,
+                &components,
+                cfg,
+            )
+            .await
         }
         _ => {
-            FlightController::connect(&assignment.mavlink_addr, &drone_tag, sysid, compid, cfg).await
+            FlightController::connect(
+                &assignment.mavlink_addr,
+                &drone_tag,
+                sysid,
+                compid,
+                &link,
+                &components,
+                cfg,
+            )
+            .await
         }
     };
     connected.map_err(|e| {
@@ -463,6 +668,7 @@ async fn apply_assignments(
     tx: &mpsc::Sender<AdapterMessage>,
     pool: &Arc<FcPool>,
     endpoints: &EndpointRegistry,
+    session_rx: watch::Receiver<bool>,
 ) -> ApplyReport {
     let diff = assignments::diff_assignments(tracker.applied(), next);
     let mut report = ApplyReport::default();
@@ -471,15 +677,21 @@ async fn apply_assignments(
 
     for (drone_tag, action) in diff.actions {
         match action {
-            assignments::AssignmentAction::Keep => {}
             assignments::AssignmentAction::Connect => {
                 let Some(assignment) = by_tag.get(&drone_tag) else {
                     continue;
                 };
-                match open_assignment(cfg, tx, endpoints, assignment).await {
+                match open_assignment(cfg, endpoints, assignment).await {
                     Ok(fc) => {
-                        spawn_link_forwarders(tx.clone(), fc.clone());
-                        pool.insert(&drone_tag, fc);
+                        attach_link(
+                            cfg,
+                            tx,
+                            pool,
+                            endpoints,
+                            assignment,
+                            fc,
+                            session_rx.clone(),
+                        );
                         tracker.set_applied(&drone_tag, (*assignment).clone());
                         report.connected += 1;
                     }
@@ -499,11 +711,20 @@ async fn apply_assignments(
                     continue;
                 };
                 // 先建新链：成功后才关旧链；失败保留旧链（该机继续在线工作）。
-                match open_assignment(cfg, tx, endpoints, assignment).await {
+                match open_assignment(cfg, endpoints, assignment).await {
                     Ok(fc) => {
                         spawn_link_forwarders(tx.clone(), fc.clone());
                         pool.remove(&drone_tag);
-                        pool.insert(&drone_tag, fc);
+                        pool.insert(&drone_tag, fc.clone());
+                        spawn_link_supervisor(
+                            cfg,
+                            tx,
+                            pool,
+                            endpoints,
+                            assignment,
+                            fc,
+                            session_rx.clone(),
+                        );
                         tracker.set_applied(&drone_tag, (*assignment).clone());
                         report.reconnected += 1;
                     }
@@ -517,6 +738,42 @@ async fn apply_assignments(
                         report_failure(tx, &drone_tag, "reconnect failed").await;
                     }
                 }
+            }
+            assignments::AssignmentAction::Keep => {
+                // 传输参数没变：协议与寻址参数逐帧生效，就地更新，链路不用重建。
+                let Some(assignment) = by_tag.get(&drone_tag) else {
+                    continue;
+                };
+                let Some(old) = tracker.applied().get(&drone_tag).cloned() else {
+                    continue;
+                };
+                let Some(fc) = pool.get(&drone_tag) else {
+                    continue;
+                };
+                if assignments::protocol_changed(&old, assignment) {
+                    match link_config_of(assignment) {
+                        Ok(link) => {
+                            fc.update_protocol(&link);
+                            report.protocol_updated += 1;
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                drone_tag = %drone_tag,
+                                error = %e,
+                                "[Adapter] invalid link parameters on assignment update"
+                            );
+                            report.failed += 1;
+                        }
+                    }
+                }
+                if assignments::addressing_changed(&old, assignment) {
+                    fc.update_addressing(
+                        assignment.mavlink_compid as u8,
+                        component_table(assignment),
+                    );
+                    report.readdressed += 1;
+                }
+                tracker.set_applied(&drone_tag, (*assignment).clone());
             }
             assignments::AssignmentAction::Disconnect => {
                 pool.remove(&drone_tag);
@@ -757,6 +1014,8 @@ mod tests {
             "drone-test",
             0,
             0,
+            &LinkConfig::default(),
+            &ComponentTable::default(),
             &cfg,
         )
         .await
@@ -805,7 +1064,7 @@ mod tests {
         };
 
         let endpoints = EndpointRegistry::new();
-        let result = connect_assignment(&cfg, &tx, &pool, &endpoints, &assignment).await;
+        let result = connect_assignment(&cfg, &tx, &pool, &endpoints, &assignment, session()).await;
 
         assert!(
             result.is_err(),
@@ -843,7 +1102,7 @@ mod tests {
         ];
 
         let endpoints = EndpointRegistry::new();
-        let connected = connect_assignments(&cfg, &tx, &pool, &endpoints, &assignments).await;
+        let connected = connect_assignments(&cfg, &tx, &pool, &endpoints, &assignments, session()).await;
 
         assert_eq!(connected, 1, "失败的那架应被跳过，其余照常建链");
         assert!(pool.get("drone-bad").is_none());
@@ -872,6 +1131,11 @@ mod tests {
         socket.local_addr().unwrap().port()
     }
 
+    /// 会话存活信号；发送端随即丢弃，守护任务立刻退出（测试不依赖重建）。
+    fn session() -> watch::Receiver<bool> {
+        watch::channel(true).1
+    }
+
     /// 参数变化：旧链关闭、新链建立，池里只剩新链，生效配置同步更新。
     #[tokio::test]
     async fn apply_assignments_rebuilds_changed_link() {
@@ -895,7 +1159,7 @@ mod tests {
         };
 
         let mut tracker = AssignmentTracker::new(&[old.clone()]);
-        connect_assignment(&cfg, &tx, &pool, &endpoints, &old)
+        connect_assignment(&cfg, &tx, &pool, &endpoints, &old, session())
             .await
             .expect("初始建链");
         assert!(pool.get("drone-x").is_some());
@@ -907,6 +1171,7 @@ mod tests {
             &tx,
             &pool,
             &endpoints,
+            session(),
         )
         .await;
 
@@ -948,11 +1213,20 @@ mod tests {
         };
 
         let mut tracker = AssignmentTracker::new(&[old.clone()]);
-        connect_assignment(&cfg, &tx, &pool, &endpoints, &old)
+        connect_assignment(&cfg, &tx, &pool, &endpoints, &old, session())
             .await
             .expect("初始建链");
 
-        let report = apply_assignments(&mut tracker, &[new], &cfg, &tx, &pool, &endpoints).await;
+        let report = apply_assignments(
+            &mut tracker,
+            &[new],
+            &cfg,
+            &tx,
+            &pool,
+            &endpoints,
+            session(),
+        )
+        .await;
 
         assert_eq!(report.failed, 1, "应记一次失败");
         assert_eq!(report.reconnected, 0);
@@ -985,12 +1259,20 @@ mod tests {
         };
 
         let mut tracker = AssignmentTracker::new(&[assignment.clone()]);
-        connect_assignment(&cfg, &tx, &pool, &endpoints, &assignment)
+        connect_assignment(&cfg, &tx, &pool, &endpoints, &assignment, session())
             .await
             .expect("初始建链");
 
-        let report =
-            apply_assignments(&mut tracker, &[assignment], &cfg, &tx, &pool, &endpoints).await;
+        let report = apply_assignments(
+            &mut tracker,
+            &[assignment],
+            &cfg,
+            &tx,
+            &pool,
+            &endpoints,
+            session(),
+        )
+        .await;
 
         assert_eq!(report.reconnected, 0);
         assert_eq!(report.connected, 0);

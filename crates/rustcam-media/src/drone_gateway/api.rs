@@ -112,6 +112,10 @@ where
         .route("/api/v1/drone/control/release", post(release_control))
         .route("/api/v1/drone/control/renew", post(renew_control))
         .route(
+            "/api/v1/drone/control/takeover/respond",
+            post(respond_takeover),
+        )
+        .route(
             "/api/v1/drone/control/force_release",
             post(force_release_control),
         )
@@ -180,6 +184,10 @@ async fn merge_link_identity(api: &Arc<dyn DroneApi>, drones: Vec<DroneDto>) -> 
                 }
                 if profile.mavlink_compid > 0 {
                     drone.mavlink_compid = profile.mavlink_compid;
+                }
+                drone.signing_link_id = profile.signing_link_id;
+                if !profile.mavlink_components.is_empty() {
+                    drone.mavlink_components = profile.mavlink_components.clone();
                 }
                 if !profile.unique_id.is_empty() {
                     drone.unique_id = profile.unique_id.clone();
@@ -684,6 +692,9 @@ struct ControlRequest {
     priority: i32,
     #[serde(default)]
     lease_seconds: i32,
+    /// 本次持有是否允许他人自动接管；缺省为允许。
+    #[serde(default)]
+    allow_takeover: Option<bool>,
 }
 
 fn default_control_type() -> String {
@@ -695,6 +706,8 @@ async fn acquire_control(
     user: DroneUser,
     Json(req): Json<ControlRequest>,
 ) -> ApiResult<ControlDto> {
+    // 缺省视为允许接管，保持与改造前一致的行为
+    let allow_takeover = req.allow_takeover.unwrap_or(true);
     match api
         .acquire_control(
             &req.drone_tag,
@@ -702,14 +715,51 @@ async fn acquire_control(
             &user.0.username,
             req.priority,
             req.lease_seconds,
+            allow_takeover,
         )
         .await
     {
         // 抢不到控制权时按规则 §11.3 返回 409，并带上当前持有人。
-        Ok(v) if !v.granted => Err(AppError::Conflict(format!(
-            "控制权由 `{}` 持有（优先级 {}，到期 {}）",
-            v.holder, v.priority, v.expire_at_ms
-        ))),
+        Ok(v) if !v.granted => Err(AppError::Conflict(if v.reason.trim().is_empty() {
+            format!(
+                "控制权由 `{}` 持有（优先级 {}，到期 {}）",
+                v.holder, v.priority, v.expire_at_ms
+            )
+        } else {
+            v.reason
+        })),
+        Ok(v) => Ok(ok(v)),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct TakeoverRespondRequest {
+    drone_tag: String,
+    #[serde(default = "default_control_type")]
+    control_type: String,
+    decision: String,
+}
+
+async fn respond_takeover(
+    Extension(api): Extension<Arc<dyn DroneApi>>,
+    user: DroneUser,
+    Json(req): Json<TakeoverRespondRequest>,
+) -> ApiResult<ControlDto> {
+    if req.decision != "yield" && req.decision != "reject" {
+        return Err(AppError::BadRequest(
+            "decision must be yield or reject".into(),
+        ));
+    }
+    match api
+        .respond_takeover(
+            &req.drone_tag,
+            &req.control_type,
+            &user.0.username,
+            &req.decision,
+        )
+        .await
+    {
         Ok(v) => Ok(ok(v)),
         Err(e) => Err(e.into()),
     }

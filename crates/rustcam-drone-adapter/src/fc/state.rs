@@ -11,6 +11,10 @@ use rustcam_drone_core::telemetry::Telemetry;
 
 use super::autopilot::{ardupilot_mode_name, px4_mode_name, AutopilotHint, AutopilotKind};
 
+/// 默认 GCS 身份（与 adapter 配置的默认 source_system / source_component 一致）。
+const DEFAULT_SOURCE_SYSTEM: u8 = 255;
+const DEFAULT_SOURCE_COMPONENT: u8 = 190;
+
 /// 唯一标识规范化：`uid == 0` → 空串（飞控未提供）；否则 16 位小写十六进制。
 ///
 /// 平台侧登记的唯一标识是小写十六进制字符串（drone-service 校验），
@@ -49,6 +53,15 @@ pub enum StateChange {
     },
     Landed {
         on_ground: bool,
+    },
+    /// 检测到外部 GCS。
+    ///
+    /// `commanding = true` 表示它在下发指令 —— 这意味着设备级排他假设已经失效，
+    /// 不只是有人连着。
+    ExternalGcs {
+        system_id: u8,
+        component_id: u8,
+        commanding: bool,
     },
 }
 
@@ -93,6 +106,13 @@ pub struct VehicleState {
     ///
     /// 由 AUTOPILOT_VERSION 消息写入，随遥测上报给平台做唯一标识核验。
     pub unique_id: String,
+    /// 是否检测到外部 GCS。
+    pub external_gcs_seen: bool,
+    /// 本链路的 GCS 身份（帧头里的发送方 system / component id）。
+    ///
+    /// 用于把"自己发出去的帧"与外部地面站区分开：帧头 id 与它相同的即是自己。
+    source_system: u8,
+    source_component: u8,
 }
 
 impl VehicleState {
@@ -133,7 +153,16 @@ impl VehicleState {
             last_heartbeat_ms: 0,
             last_seen_ms: 0,
             unique_id: String::new(),
+            external_gcs_seen: false,
+            source_system: DEFAULT_SOURCE_SYSTEM,
+            source_component: DEFAULT_SOURCE_COMPONENT,
         }
+    }
+
+    /// 记录本链路的 GCS 身份（帧头里的发送方 id）。
+    pub fn set_source_identity(&mut self, system: u8, component: u8) {
+        self.source_system = system;
+        self.source_component = component;
     }
 
     pub fn is_online(&self, now_ms: i64, timeout_ms: u64) -> bool {
@@ -144,12 +173,44 @@ impl VehicleState {
     ///
     /// 只信任飞控 HEARTBEAT（`autopilot != INVALID` 且 `type != GCS`），
     /// 避免把地面站或其它机载组件误认成被控对象。
-    pub fn apply(&mut self, msg: MavMessage, now_ms: i64) -> Vec<StateChange> {
+    ///
+    /// `source_system` / `source_component` 来自帧头，用于识别平台之外的地面站。
+    pub fn apply(
+        &mut self,
+        msg: MavMessage,
+        now_ms: i64,
+        source_system: u8,
+        source_component: u8,
+    ) -> Vec<StateChange> {
         let mut changes = Vec::new();
         self.last_seen_ms = now_ms;
 
+        // 本链路自身的 GCS 身份：帧头 id 与配置一致的即是自己发的帧。
+        let is_self = source_system == self.source_system
+            && source_component == self.source_component;
+
         match msg {
+            MavMessage::COMMAND_LONG(_) | MavMessage::COMMAND_INT(_) => {
+                // 外部 GCS 下发指令：设备级排他假设已失效。
+                if !is_self {
+                    self.external_gcs_seen = true;
+                    changes.push(StateChange::ExternalGcs {
+                        system_id: source_system,
+                        component_id: source_component,
+                        commanding: true,
+                    });
+                }
+            }
             MavMessage::HEARTBEAT(hb) => {
+                if hb.mavtype == MavType::MAV_TYPE_GCS && !is_self {
+                    self.external_gcs_seen = true;
+                    changes.push(StateChange::ExternalGcs {
+                        system_id: source_system,
+                        component_id: source_component,
+                        commanding: false,
+                    });
+                    return changes;
+                }
                 let is_fc = hb.autopilot != MavAutopilot::MAV_AUTOPILOT_INVALID
                     && !matches!(
                         hb.mavtype,
@@ -408,6 +469,22 @@ mod tests {
         })
     }
 
+    /// 以飞控身份（sysid 1 / compid 1）应用一条消息。
+    fn apply_fc(st: &mut VehicleState, msg: MavMessage, now_ms: i64) -> Vec<StateChange> {
+        st.apply(msg, now_ms, 1, 1)
+    }
+
+    fn heartbeat_with(mavtype: MavType, autopilot: MavAutopilot) -> MavMessage {
+        MavMessage::HEARTBEAT(HEARTBEAT_DATA {
+            custom_mode: 0,
+            mavtype,
+            autopilot,
+            base_mode: MavModeFlag::empty(),
+            system_status: MavState::MAV_STATE_ACTIVE,
+            mavlink_version: 3,
+        })
+    }
+
     /// 带唯一标识的固件版本消息（`uid = 0` 表示飞控未提供）。
     fn autopilot_version(uid: u64) -> MavMessage {
         MavMessage::AUTOPILOT_VERSION(AUTOPILOT_VERSION_DATA {
@@ -425,12 +502,13 @@ mod tests {
         })
     }
 
-    fn px4_loiter_heartbeat() -> MavMessage {        heartbeat(
+    fn px4_loiter_heartbeat() -> MavMessage {
+        heartbeat(
             MavAutopilot::MAV_AUTOPILOT_PX4,
             MavType::MAV_TYPE_QUADROTOR,
-            super::super::autopilot::px4_custom_mode(
-                super::super::autopilot::PX4_MAIN_MODE_AUTO,
-                super::super::autopilot::PX4_SUB_MODE_AUTO_LOITER,
+            rustcam_drone_fc::profile::px4_custom_mode(
+                rustcam_drone_fc::profile::PX4_MAIN_MODE_AUTO,
+                rustcam_drone_fc::profile::PX4_SUB_MODE_AUTO_LOITER,
             ),
             true,
         )
@@ -439,7 +517,7 @@ mod tests {
     #[test]
     fn autopilot_version_uid_is_captured_as_unique_id() {
         let mut st = VehicleState::new(AutopilotHint::Auto);
-        let changes = st.apply(autopilot_version(0x0011_2233_4455_6677), 1_000);
+        let changes = apply_fc(&mut st, autopilot_version(0x0011_2233_4455_6677), 1_000);
         assert_eq!(st.unique_id, "0011223344556677");
         assert!(changes.iter().any(|c| matches!(
             c,
@@ -450,21 +528,21 @@ mod tests {
     #[test]
     fn autopilot_version_uid_zero_means_no_unique_id() {
         let mut st = VehicleState::new(AutopilotHint::Auto);
-        st.apply(autopilot_version(0), 1_000);
+        apply_fc(&mut st, autopilot_version(0), 1_000);
         assert_eq!(st.unique_id, "");
     }
 
     #[test]
     fn autopilot_version_uid_is_normalized_to_lowercase_hex() {
         let mut st = VehicleState::new(AutopilotHint::Auto);
-        st.apply(autopilot_version(0xDEAD_BEEF_1234_5678), 1_000);
+        apply_fc(&mut st, autopilot_version(0xDEAD_BEEF_1234_5678), 1_000);
         assert_eq!(st.unique_id, "deadbeef12345678");
     }
 
     #[test]
     fn heartbeat_detects_px4_and_mode() {
         let mut st = VehicleState::new(AutopilotHint::Auto);
-        let changes = st.apply(px4_loiter_heartbeat(), 1_000);
+        let changes = apply_fc(&mut st, px4_loiter_heartbeat(), 1_000);
         assert_eq!(st.autopilot, AutopilotKind::Px4);
         assert_eq!(st.mode, "AUTO.LOITER");
         assert!(st.armed);
@@ -478,7 +556,8 @@ mod tests {
     #[test]
     fn heartbeat_detects_ardupilot_guided() {
         let mut st = VehicleState::new(AutopilotHint::Auto);
-        st.apply(
+        apply_fc(
+            &mut st,
             heartbeat(
                 MavAutopilot::MAV_AUTOPILOT_ARDUPILOTMEGA,
                 MavType::MAV_TYPE_QUADROTOR,
@@ -503,26 +582,121 @@ mod tests {
                 false,
             ),
             1_000,
+            99,
+            1,
         );
-        assert!(changes.is_empty());
+        assert!(
+            !changes
+                .iter()
+                .any(|c| matches!(c, StateChange::Heartbeat { .. })),
+            "GCS 心跳不得被当作飞控心跳"
+        );
         assert_eq!(st.autopilot, AutopilotKind::Unknown);
-        assert_eq!(st.last_heartbeat_ms, 0);
+        assert_eq!(st.last_heartbeat_ms, 0, "GCS 心跳不得更新飞控心跳时间");
+    }
+
+    #[test]
+    fn external_gcs_heartbeat_is_detected() {
+        let mut st = VehicleState::new(AutopilotHint::Auto);
+        let msg = heartbeat_with(MavType::MAV_TYPE_GCS, MavAutopilot::MAV_AUTOPILOT_INVALID);
+        let changes = st.apply(msg, 1_000, 99, 1);
+        assert!(
+            changes.iter().any(|c| matches!(
+                c,
+                StateChange::ExternalGcs {
+                    system_id: 99,
+                    commanding: false,
+                    ..
+                }
+            )),
+            "外部 GCS 心跳必须被检出"
+        );
+        assert!(st.external_gcs_seen);
+    }
+
+    #[test]
+    fn external_gcs_command_is_detected_as_commanding() {
+        let mut st = VehicleState::new(AutopilotHint::Auto);
+        let msg = MavMessage::COMMAND_LONG(COMMAND_LONG_DATA {
+            target_system: 1,
+            target_component: 1,
+            command: MavCmd::MAV_CMD_NAV_TAKEOFF,
+            confirmation: 0,
+            param1: 0.0,
+            param2: 0.0,
+            param3: 0.0,
+            param4: 0.0,
+            param5: 0.0,
+            param6: 0.0,
+            param7: 0.0,
+        });
+        let changes = st.apply(msg, 1_000, 42, 1);
+        assert!(
+            changes.iter().any(|c| matches!(
+                c,
+                StateChange::ExternalGcs {
+                    commanding: true,
+                    ..
+                }
+            )),
+            "外部 GCS 下发指令必须被检出且标记为 commanding"
+        );
+        assert!(st.external_gcs_seen);
+    }
+
+    #[test]
+    fn own_gcs_identity_is_not_flagged() {
+        let mut st = VehicleState::new(AutopilotHint::Auto);
+        // 平台自身的 GCS 身份：sysid 255 / compid 190
+        let msg = heartbeat_with(MavType::MAV_TYPE_GCS, MavAutopilot::MAV_AUTOPILOT_INVALID);
+        let changes = st.apply(msg, 1_000, 255, 190);
+        assert!(
+            !changes
+                .iter()
+                .any(|c| matches!(c, StateChange::ExternalGcs { .. })),
+            "平台自身的 GCS 身份不得被误判为外部 GCS"
+        );
+        assert!(!st.external_gcs_seen);
+    }
+
+    #[test]
+    fn own_gcs_command_is_not_flagged() {
+        let mut st = VehicleState::new(AutopilotHint::Auto);
+        let msg = MavMessage::COMMAND_LONG(COMMAND_LONG_DATA {
+            target_system: 1,
+            target_component: 1,
+            command: MavCmd::MAV_CMD_NAV_TAKEOFF,
+            confirmation: 0,
+            param1: 0.0,
+            param2: 0.0,
+            param3: 0.0,
+            param4: 0.0,
+            param5: 0.0,
+            param6: 0.0,
+            param7: 0.0,
+        });
+        let changes = st.apply(msg, 1_000, 255, 190);
+        assert!(!changes
+            .iter()
+            .any(|c| matches!(c, StateChange::ExternalGcs { .. })));
+        assert!(!st.external_gcs_seen);
     }
 
     #[test]
     fn every_heartbeat_reports_state() {
         let mut st = VehicleState::new(AutopilotHint::Auto);
-        assert_eq!(st.apply(px4_loiter_heartbeat(), 1_000).len(), 1);
+        assert_eq!(apply_fc(&mut st, px4_loiter_heartbeat(), 1_000).len(), 1);
         // 心跳必须逐帧上报，否则掉线再上线时 reader 无法恢复 online。
-        assert_eq!(st.apply(px4_loiter_heartbeat(), 2_000).len(), 1);
-        assert_eq!(st.apply(px4_loiter_heartbeat(), 3_000).len(), 1);
+        assert_eq!(apply_fc(&mut st, px4_loiter_heartbeat(), 2_000).len(), 1);
+        assert_eq!(apply_fc(&mut st, px4_loiter_heartbeat(), 3_000).len(), 1);
     }
 
     #[test]
     fn global_position_and_attitude_fill_telemetry() {
         let mut st = VehicleState::new(AutopilotHint::Auto);
-        st.apply(px4_loiter_heartbeat(), 1_000);
-        st.apply(
+        apply_fc(&mut st, px4_loiter_heartbeat(), 1_000);
+        apply_fc(
+            &mut st,
             MavMessage::ATTITUDE(ATTITUDE_DATA {
                 time_boot_ms: 1,
                 roll: 0.1,
@@ -534,7 +708,8 @@ mod tests {
             }),
             1_000,
         );
-        st.apply(
+        apply_fc(
+            &mut st,
             MavMessage::GLOBAL_POSITION_INT(GLOBAL_POSITION_INT_DATA {
                 time_boot_ms: 1,
                 lat: 312_304_000,
@@ -566,7 +741,8 @@ mod tests {
     #[test]
     fn quaternion_is_converted_to_wxyz() {
         let mut st = VehicleState::new(AutopilotHint::Auto);
-        st.apply(
+        apply_fc(
+            &mut st,
             MavMessage::ATTITUDE_QUATERNION(ATTITUDE_QUATERNION_DATA {
                 time_boot_ms: 1,
                 q1: 0.9,
@@ -589,7 +765,8 @@ mod tests {
     #[test]
     fn battery_comes_from_sys_status_or_battery_status() {
         let mut st = VehicleState::new(AutopilotHint::Auto);
-        st.apply(
+        apply_fc(
+            &mut st,
             MavMessage::SYS_STATUS(SYS_STATUS_DATA {
                 onboard_control_sensors_present: MavSysStatusSensor::empty(),
                 onboard_control_sensors_enabled: MavSysStatusSensor::empty(),
@@ -611,7 +788,8 @@ mod tests {
         assert!((t.battery_pct - 73.0).abs() < 1e-9);
         assert!((t.voltage - 12.4).abs() < 1e-9);
 
-        st.apply(
+        apply_fc(
+            &mut st,
             MavMessage::BATTERY_STATUS(BATTERY_STATUS_DATA {
                 current_consumed: -1,
                 energy_consumed: -1,
@@ -644,7 +822,8 @@ mod tests {
     #[test]
     fn gps_fix_and_home_are_reported() {
         let mut st = VehicleState::new(AutopilotHint::Auto);
-        st.apply(
+        apply_fc(
+            &mut st,
             MavMessage::GPS_RAW_INT(GPS_RAW_INT_DATA {
                 time_usec: 0,
                 lat: 312_304_000,
@@ -659,7 +838,8 @@ mod tests {
             }),
             1_000,
         );
-        st.apply(
+        apply_fc(
+            &mut st,
             MavMessage::HOME_POSITION(HOME_POSITION_DATA {
                 latitude: 312_300_000,
                 longitude: 1_214_730_000,
@@ -685,7 +865,8 @@ mod tests {
     #[test]
     fn command_ack_and_statustext_produce_events() {
         let mut st = VehicleState::new(AutopilotHint::Auto);
-        let changes = st.apply(
+        let changes = apply_fc(
+            &mut st,
             MavMessage::COMMAND_ACK(COMMAND_ACK_DATA {
                 command: MavCmd::MAV_CMD_NAV_LAND,
                 result: MavResult::MAV_RESULT_ACCEPTED,
@@ -701,7 +882,8 @@ mod tests {
         );
 
         let text = CharArray::from("landing");
-        let changes = st.apply(
+        let changes = apply_fc(
+            &mut st,
             MavMessage::STATUSTEXT(STATUSTEXT_DATA {
                 severity: MavSeverity::MAV_SEVERITY_WARNING,
                 text,
@@ -720,12 +902,13 @@ mod tests {
     #[test]
     fn link_quality_reflects_heartbeat_age_and_rssi() {
         let mut st = VehicleState::new(AutopilotHint::Auto);
-        st.apply(px4_loiter_heartbeat(), 1_000);
+        apply_fc(&mut st, px4_loiter_heartbeat(), 1_000);
         assert_eq!(st.link_quality(1_000, 5_000), 100);
         // 4s 时心跳已过 3s：剩余时间 (5-3)/(5-1.5) ≈ 57%
         assert_eq!(st.link_quality(4_000, 5_000), 57);
         assert_eq!(st.link_quality(9_000, 5_000), 0);
-        st.apply(
+        apply_fc(
+            &mut st,
             MavMessage::RADIO_STATUS(RADIO_STATUS_DATA {
                 rxerrors: 0,
                 fixed: 0,
@@ -743,7 +926,7 @@ mod tests {
     #[test]
     fn offline_after_timeout() {
         let mut st = VehicleState::new(AutopilotHint::Auto);
-        st.apply(px4_loiter_heartbeat(), 1_000);
+        apply_fc(&mut st, px4_loiter_heartbeat(), 1_000);
         assert!(st.is_online(5_000, 5_000));
         assert!(!st.is_online(6_001, 5_000));
     }

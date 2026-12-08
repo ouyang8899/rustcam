@@ -75,6 +75,8 @@ mod tests {
                 mavlink_version: 2,
                 mavlink_sysid: 1,
                 mavlink_compid: 1,
+                signing_link_id: 0,
+                mavlink_components: Default::default(),
             }],
         };
         assert_eq!(ack.assigned_drone_tags[0], "drone-a");

@@ -12,11 +12,11 @@ use rustcam_drone_proto::link::DeviceAssignment;
 pub enum AssignmentAction {
     /// 新增：建链。
     Connect,
-    /// 链路参数变化：重建链路。
+    /// 传输参数变化：重建链路。
     Reconnect,
     /// 快照里消失（档案删除或换归属）：关链。
     Disconnect,
-    /// 无变化：保持不动。
+    /// 传输参数没变：链路保持，协议与寻址参数就地更新。
     Keep,
 }
 
@@ -28,8 +28,8 @@ pub struct AssignmentDiff {
 
 /// 比较两次分配快照，得到每台机体要做的动作。
 ///
-/// 只比较 adapter 真正消费的字段（端点 / sysid / compid）：
-/// 签名密钥、协议版本等字段 adapter 并未消费，变化不触发重建。
+/// 只有传输层参数（端点 / 飞控系统号）变了才重建链路；版本、签名与寻址参数
+/// 逐帧生效，由调用方就地更新。
 pub fn diff_assignments(
     applied: &HashMap<String, DeviceAssignment>,
     next: &[DeviceAssignment],
@@ -58,11 +58,25 @@ pub fn diff_assignments(
     AssignmentDiff { actions }
 }
 
-/// adapter 消费的链路参数是否变化。
-fn link_params_changed(old: &DeviceAssignment, new: &DeviceAssignment) -> bool {
-    old.mavlink_addr != new.mavlink_addr
-        || old.mavlink_sysid != new.mavlink_sysid
-        || old.mavlink_compid != new.mavlink_compid
+/// 传输层参数：端点与飞控系统号变了要重建链路。
+///
+/// 端点决定连到哪，系统号决定共享端口上按哪条流分派；这两项变了只能重建。
+/// 版本、签名、组件 id 都是逐帧决定的参数，改了就地更新即可。
+pub fn link_params_changed(old: &DeviceAssignment, new: &DeviceAssignment) -> bool {
+    old.mavlink_addr != new.mavlink_addr || old.mavlink_sysid != new.mavlink_sysid
+}
+
+/// 协议参数：版本与签名逐帧决定，就地更新即可。
+pub fn protocol_changed(old: &DeviceAssignment, new: &DeviceAssignment) -> bool {
+    old.mavlink_version != new.mavlink_version
+        || old.signing_secret != new.signing_secret
+        || old.signing_link_id != new.signing_link_id
+        || old.allow_unsigned != new.allow_unsigned
+}
+
+/// 寻址参数：目标组件写在消息体里，一条链路可发往多个组件。
+pub fn addressing_changed(old: &DeviceAssignment, new: &DeviceAssignment) -> bool {
+    old.mavlink_compid != new.mavlink_compid || old.mavlink_components != new.mavlink_components
 }
 
 /// 维护"当前生效配置"，供下一次差量比较。
@@ -78,6 +92,10 @@ pub struct ApplyReport {
     pub connected: usize,
     /// 重建的链路数。
     pub reconnected: usize,
+    /// 就地更新协议参数的链路数。
+    pub protocol_updated: usize,
+    /// 就地更新寻址的链路数。
+    pub readdressed: usize,
     /// 关闭的链路数。
     pub disconnected: usize,
     /// 失败次数（失败时旧链保留）。
@@ -177,15 +195,15 @@ mod tests {
         );
     }
 
-    /// adapter 不消费的字段变化不触发重建。
+    /// 组件表变化只改寻址：一条链路可发往多个组件，不必重建。
     #[test]
-    fn diff_ignores_fields_adapter_does_not_consume() {
+    fn diff_updates_addressing_when_component_table_changes() {
         let mut old = assignment("drone-a", "udpin:0.0.0.0:14540", 1);
         let mut new = old.clone();
-        old.signing_secret = "old-secret".into();
-        new.signing_secret = "new-secret".into();
-        new.allow_unsigned = !new.allow_unsigned;
-        new.mavlink_version = 1;
+        old.mavlink_components
+            .insert("camera".into(), 100);
+        new.mavlink_components
+            .insert("camera".into(), 101);
 
         let applied = applied_of(&[old]);
         let diff = diff_assignments(&applied, &[new]);
@@ -193,6 +211,34 @@ mod tests {
             diff.actions,
             vec![("drone-a".to_string(), AssignmentAction::Keep)]
         );
+        assert!(addressing_changed(
+            &assignment("drone-a", "udpin:0.0.0.0:14540", 1),
+            &{
+                let mut next = assignment("drone-a", "udpin:0.0.0.0:14540", 1);
+                next.mavlink_components.insert("camera".into(), 101);
+                next
+            }
+        ));
+    }
+
+    /// 签名与版本逐帧决定：变了也不重建链路。
+    #[test]
+    fn diff_keeps_link_when_signing_parameters_change() {
+        let mut old = assignment("drone-a", "udpin:0.0.0.0:14540", 1);
+        let mut new = old.clone();
+        old.signing_secret = "old-secret".into();
+        new.signing_secret = "new-secret".into();
+        new.allow_unsigned = !new.allow_unsigned;
+        new.mavlink_version = 1;
+        new.signing_link_id = 2;
+
+        let applied = applied_of(&[old.clone()]);
+        let diff = diff_assignments(&applied, &[new.clone()]);
+        assert_eq!(
+            diff.actions,
+            vec![("drone-a".to_string(), AssignmentAction::Keep)]
+        );
+        assert!(protocol_changed(&old, &new));
     }
 
     /// tracker 记录生效配置；替换整份快照后差量能识别出变化。

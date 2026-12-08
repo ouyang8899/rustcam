@@ -32,11 +32,19 @@
       <el-form-item label="生效方式">
         <span class="instant">立即生效</span>
       </el-form-item>
+      <el-form-item label="自动接管">
+        <el-checkbox v-model="allowTakeoverModel">
+          允许他人自动接管
+        </el-checkbox>
+      </el-form-item>
     </el-form>
 
     <div class="lease-hint">
       控制权从现在开始计时，{{ durationLabel }}后自动释放；到期前可续约或释放。
       <span v-if="expireText">约 {{ expireText }} 到期。</span>
+      <div v-if="!allowTakeoverModel" class="lease-warning">
+        关闭后他人仍可发起交接请求，由你决定是否让出；这不是锁。
+      </div>
     </div>
 
     <template #footer>
@@ -60,15 +68,20 @@ const props = defineProps({
   title: { type: String, default: '申请控制权' },
   confirmText: { type: String, default: '确认申请' },
   defaultSeconds: { type: Number, default: DEFAULT_LEASE_SECONDS },
+  allowTakeover: { type: Boolean, default: true },
 })
 
-const emit = defineEmits(['update:modelValue', 'confirm'])
+const emit = defineEmits(['update:modelValue', 'update:allowTakeover', 'confirm'])
 
 const leaseOptions = LEASE_OPTIONS
 const selected = ref(DEFAULT_LEASE_SECONDS)
 const customMinutes = ref(5)
 
 const isCustom = computed(() => selected.value === 'custom')
+const allowTakeoverModel = computed({
+  get: () => props.allowTakeover,
+  set: (value) => emit('update:allowTakeover', value),
+})
 const leaseSeconds = computed(() =>
   isCustom.value
     ? Math.max(60, Math.round(Number(customMinutes.value || 0) * 60))
@@ -142,5 +155,9 @@ function confirm() {
   padding: 8px 10px;
   border-radius: 0;
   background: var(--bg-base);
+}
+.lease-warning {
+  margin-top: 4px;
+  color: var(--el-color-warning);
 }
 </style>
