@@ -182,7 +182,7 @@ impl VehicleState {
         source_system: u8,
         source_component: u8,
     ) -> Vec<StateChange> {
-        let mut changes = Vec::new();
+        let mut changes: Vec<StateChange> = Vec::new();
         self.last_seen_ms = now_ms;
 
         // 本链路自身的 GCS 身份：帧头 id 与配置一致的即是自己发的帧。

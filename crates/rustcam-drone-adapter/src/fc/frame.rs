@@ -15,6 +15,45 @@ use ::mavlink::{
 
 use rustcam_drone_fc::link::LinkConfig;
 
+/// MAVLink 1 start-of-frame marker.
+pub const STX_V1: u8 = 0xFE;
+/// MAVLink 2 start-of-frame marker.
+pub const STX_V2: u8 = 0xFD;
+
+/// Total length of the frame starting at `bytes[0]`, if its header is present.
+///
+/// Used to split an arbitrary byte buffer into frames before handing each one to
+/// the reader. Returns `None` when `bytes` does not start with a complete MAVLink
+/// header; callers must then wait for more input rather than treat it as garbage.
+pub fn frame_len(bytes: &[u8]) -> Option<usize> {
+    use ::mavlink::consts;
+
+    let stx = *bytes.first()?;
+    if bytes.len() <= consts::v2::INCOMPAT_FLAGS_OFFSET {
+        return None;
+    }
+    let payload = usize::from(bytes[consts::PAYLOAD_LEN_OFFSET]);
+    match stx {
+        STX_V1 => Some(consts::STX_SIZE + consts::v1::HEADER_SIZE + payload + consts::CHECKSUM_SIZE),
+        STX_V2 => {
+            let flags = bytes[consts::v2::INCOMPAT_FLAGS_OFFSET];
+            let header = consts::v2::MIN_HEADER_SIZE
+                + if flags & consts::v2::IFLAG_SYSID32 != 0 {
+                    consts::v2::SYSID32_EXTRA_HEADER_SIZE
+                } else {
+                    0
+                };
+            let signature = if flags & consts::v2::IFLAG_SIGNED != 0 {
+                consts::v2::SIGNATURE_SIZE
+            } else {
+                0
+            };
+            Some(consts::STX_SIZE + header + payload + consts::CHECKSUM_SIZE + signature)
+        }
+        _ => None,
+    }
+}
+
 /// 一条链路当前的协议参数：每帧怎么编、怎么验。
 #[derive(Clone)]
 pub struct FrameProtocol {

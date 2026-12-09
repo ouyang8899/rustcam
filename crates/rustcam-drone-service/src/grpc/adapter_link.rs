@@ -190,6 +190,17 @@ async fn handle_device_event(state: &DroneState, event: rustcam_drone_proto::com
             presence::set_device_link_state(state, &event.drone_tag, false, &event.detail).await;
             return;
         }
+        // 首次建链失败：该机当前不可达，先标离线并告警；adapter 会在后台重试。
+        "link_connect_failed" => {
+            presence::set_device_link_state(state, &event.drone_tag, false, &event.detail).await;
+            let _ = state.event_tx.send(DroneEvent::Alert {
+                drone_tag: event.drone_tag,
+                rule: "link_connect_failed".to_string(),
+                level: "warning".to_string(),
+                message: event.detail,
+            });
+            return;
+        }
         // 重配失败：该机仍用旧链工作（未掉线），但配置没有生效——必须告警。
         "link_reconfig_failed" => {
             presence::set_device_link_state(state, &event.drone_tag, true, &event.detail).await;
@@ -516,6 +527,36 @@ mod tests {
             rustcam_drone_core::event::DroneEvent::Alert { rule, level, .. } => {
                 assert_eq!(rule, "link_reconfig_failed");
                 assert_eq!(level, "error");
+            }
+            other => panic!("expected Alert, got {other:?}"),
+        }
+    }
+
+    /// 首次建链失败事件要标离线并产生 warning 告警。
+    #[tokio::test]
+    async fn link_connect_failed_becomes_warning_alert() {
+        let state = DroneState::new(DroneConfig::default());
+        let mut events = state.event_tx.subscribe();
+
+        handle_device_event(
+            &state,
+            proto::DeviceEvent {
+                drone_tag: "drone-001".into(),
+                r#type: "link_connect_failed".into(),
+                detail: "connect timed out after 5000 ms".into(),
+                ts_ms: 1,
+            },
+        )
+        .await;
+
+        let alert = tokio::time::timeout(std::time::Duration::from_secs(2), events.recv())
+            .await
+            .expect("应产生告警")
+            .expect("事件通道");
+        match alert {
+            rustcam_drone_core::event::DroneEvent::Alert { rule, level, .. } => {
+                assert_eq!(rule, "link_connect_failed");
+                assert_eq!(level, "warning");
             }
             other => panic!("expected Alert, got {other:?}"),
         }

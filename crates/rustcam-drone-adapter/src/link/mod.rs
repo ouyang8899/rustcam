@@ -411,7 +411,18 @@ async fn connect_assignments(
                 tracing::warn!(
                     drone_tag = %assignment.drone_tag,
                     error = %e,
-                    "[Adapter] flight controller link failed, skipping this drone"
+                    "[Adapter] flight controller link failed, scheduling background retry"
+                );
+                // 会话启动时建链失败：先让平台把该机标为离线，再在后台按退避重试，
+                // 不阻塞同一 adapter 上其余机体的建链。
+                report_connect_failure(tx, &assignment.drone_tag, &e.to_string()).await;
+                spawn_link_bootstrap(
+                    cfg.clone(),
+                    tx.clone(),
+                    pool.clone(),
+                    endpoints.clone(),
+                    assignment.clone(),
+                    session_rx.clone(),
                 );
             }
         }
@@ -419,16 +430,84 @@ async fn connect_assignments(
     connected
 }
 
-/// 判断一条链路是否应复用共享端口，返回 (注册键, 绑定目标)。
-///
-/// 只有 `udpin`（本地监听）且 sysid 非零时才共享：sysid 是分派依据。
-fn shared_target(addr: &str) -> Option<(String, String)> {
-    let address = MavAddress::parse(addr).ok()?;
-    if address.transport() != Transport::UdpIn {
-        return None;
+/// 首次建链失败后的后台重试：按退避反复拨号，成功后挂上转发与守护。
+fn spawn_link_bootstrap(
+    cfg: AdapterConfig,
+    tx: mpsc::Sender<AdapterMessage>,
+    pool: Arc<FcPool>,
+    endpoints: EndpointRegistry,
+    assignment: rustcam_drone_proto::link::DeviceAssignment,
+    mut session_rx: watch::Receiver<bool>,
+) {
+    tokio::spawn(async move {
+        let drone_tag = assignment.drone_tag.clone();
+        let mut backoff = Backoff::from_secs_jittered(
+            cfg.reconnect_min_secs,
+            cfg.reconnect_max_secs,
+            0.2,
+        );
+        loop {
+            tokio::select! {
+                _ = wait_session_end(&mut session_rx) => return,
+                _ = tokio::time::sleep(backoff.next_delay()) => {}
+            }
+            match connect_assignment(
+                &cfg,
+                &tx,
+                &pool,
+                &endpoints,
+                &assignment,
+                session_rx.clone(),
+            )
+            .await
+            {
+                Ok(()) => {
+                    tracing::info!(
+                        drone_tag = %drone_tag,
+                        "[Adapter] deferred flight controller link established"
+                    );
+                    return;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        drone_tag = %drone_tag,
+                        error = %e,
+                        "[Adapter] deferred flight controller link retry failed"
+                    );
+                }
+            }
+        }
+    });
+}
+
+/// 等待会话结束：值为 `false` 或信号端被丢弃都视为结束。
+async fn wait_session_end(rx: &mut watch::Receiver<bool>) {
+    while *rx.borrow() {
+        if rx.changed().await.is_err() {
+            return;
+        }
     }
+}
+
+/// 共享端口类型：UDP 与 TCP 的监听语义不同，注册与建链要分开。
+#[derive(Clone, Copy)]
+enum SharedKind {
+    Udp,
+    Tcp,
+}
+
+/// 判断一条链路是否应复用共享端口，返回 (注册键, 绑定目标, 端口类型)。
+///
+/// 只有本地监听（`udpin` / `tcpin`）且 sysid 非零时才共享：sysid 是分派依据。
+fn shared_target(addr: &str) -> Option<(String, String, SharedKind)> {
+    let address = MavAddress::parse(addr).ok()?;
+    let kind = match address.transport() {
+        Transport::UdpIn => SharedKind::Udp,
+        Transport::TcpIn => SharedKind::Tcp,
+        _ => return None,
+    };
     let (_, target) = address.as_str().split_once(':')?;
-    Some((address.as_str().to_string(), target.to_string()))
+    Some((address.as_str().to_string(), target.to_string(), kind))
 }
 
 /// 平台 → adapter 的单架链路信息：描述一条机载链路身份与飞控寻址。
@@ -609,34 +688,58 @@ async fn open_assignment(
     let link = link_config_of(assignment)?;
     let components = component_table(assignment);
 
-    // `udpin` + 非零 sysid 走共享端口：同一端口按 sysid 分派给多架飞控。
-    let connected = match shared_target(&assignment.mavlink_addr) {
-        Some((key, target)) if sysid > 0 => {
-            let endpoint = endpoints.get_or_bind(key, &target).await?;
-            FlightController::connect_shared(
-                endpoint,
-                sysid,
-                &drone_tag,
-                compid,
-                &link,
-                &components,
-                cfg,
-            )
-            .await
-        }
-        _ => {
-            FlightController::connect(
-                &assignment.mavlink_addr,
-                &drone_tag,
-                sysid,
-                compid,
-                &link,
-                &components,
-                cfg,
-            )
-            .await
+    // `udpin` / `tcpin` + 非零 sysid 走共享端口：同一端口按 sysid 分派给多架飞控。
+    let attempt = async {
+        match shared_target(&assignment.mavlink_addr) {
+            Some((key, target, SharedKind::Udp)) if sysid > 0 => {
+                let endpoint = endpoints.get_or_bind(key, &target).await?;
+                FlightController::connect_shared(
+                    endpoint,
+                    sysid,
+                    &drone_tag,
+                    compid,
+                    &link,
+                    &components,
+                    cfg,
+                )
+                .await
+            }
+            Some((key, target, SharedKind::Tcp)) if sysid > 0 => {
+                let endpoint = endpoints.get_or_bind_tcp(key, &target).await?;
+                FlightController::connect_shared_tcp(
+                    endpoint,
+                    sysid,
+                    &drone_tag,
+                    compid,
+                    &link,
+                    &components,
+                    cfg,
+                )
+                .await
+            }
+            _ => {
+                FlightController::connect(
+                    &assignment.mavlink_addr,
+                    &drone_tag,
+                    sysid,
+                    compid,
+                    &link,
+                    &components,
+                    cfg,
+                )
+                .await
+            }
         }
     };
+    // 拨号可能长时间挂起（对端不可达时由 OS 决定超时）：超时后转后台重试，
+    // 避免一架机拖住整个会话启动。
+    let timeout = Duration::from_millis(cfg.connect_timeout_ms.max(1));
+    let connected = tokio::time::timeout(timeout, attempt).await.unwrap_or_else(|_| {
+        Err(anyhow::anyhow!(
+            "flight controller connect timed out after {} ms",
+            timeout.as_millis()
+        ))
+    });
     connected.map_err(|e| {
         tracing::warn!(
             drone_tag = %drone_tag,
@@ -787,11 +890,25 @@ async fn apply_assignments(
 
 /// 上报重配失败：平台据此产生告警（该机仍用旧链工作）。
 async fn report_failure(tx: &mpsc::Sender<AdapterMessage>, drone_tag: &str, detail: &str) {
+    report_event(tx, drone_tag, "link_reconfig_failed", detail).await;
+}
+
+/// 上报首次建链失败：平台据此把该机标为离线并告警；随后转入后台重试。
+async fn report_connect_failure(tx: &mpsc::Sender<AdapterMessage>, drone_tag: &str, detail: &str) {
+    report_event(tx, drone_tag, "link_connect_failed", detail).await;
+}
+
+async fn report_event(
+    tx: &mpsc::Sender<AdapterMessage>,
+    drone_tag: &str,
+    kind: &str,
+    detail: &str,
+) {
     let _ = tx
         .send(AdapterMessage {
             payload: Some(Payload::Event(rustcam_drone_proto::common::DeviceEvent {
                 drone_tag: drone_tag.to_string(),
-                r#type: "link_reconfig_failed".into(),
+                r#type: kind.to_string(),
                 detail: detail.to_string(),
                 ts_ms: fc::now_ms(),
             })),
@@ -1107,6 +1224,70 @@ mod tests {
         assert_eq!(connected, 1, "失败的那架应被跳过，其余照常建链");
         assert!(pool.get("drone-bad").is_none());
         assert!(pool.get("drone-ok").is_some());
+    }
+
+    /// 首次建链失败必须上报 `link_connect_failed`，平台据此标离线并告警。
+    #[tokio::test]
+    async fn failed_link_reports_connect_failed_event() {
+        let blocker = std::net::UdpSocket::bind("0.0.0.0:0").expect("bind blocker");
+        let port = blocker.local_addr().expect("local addr").port();
+        let cfg = AdapterConfig::default();
+        let (tx, mut rx) = mpsc::channel(8);
+        let pool = Arc::new(FcPool::default());
+        let assignment = rustcam_drone_proto::link::DeviceAssignment {
+            drone_tag: "drone-x".into(),
+            mavlink_addr: format!("udpin:0.0.0.0:{port}"),
+            ..Default::default()
+        };
+        let endpoints = EndpointRegistry::new();
+
+        let connected =
+            connect_assignments(&cfg, &tx, &pool, &endpoints, &[assignment], session()).await;
+        assert_eq!(connected, 0);
+
+        let msg = rx.recv().await.expect("connect failure event");
+        match msg.payload {
+            Some(Payload::Event(ev)) => {
+                assert_eq!(ev.r#type, "link_connect_failed");
+                assert_eq!(ev.drone_tag, "drone-x");
+            }
+            other => panic!("expected event, got {other:?}"),
+        }
+    }
+
+    /// `tcpin` 同一端口也应共享：多架机订阅一个监听端口，按 sysid 分派。
+    #[tokio::test]
+    async fn tcpin_assignments_share_one_listener() {
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind free tcp");
+            listener.local_addr().expect("local addr").port()
+        };
+        let cfg = AdapterConfig::default();
+        let (tx, _guard) = mpsc::channel(8);
+        let pool = Arc::new(FcPool::default());
+        let addr = format!("tcpin:127.0.0.1:{port}");
+        let assignments = vec![
+            rustcam_drone_proto::link::DeviceAssignment {
+                drone_tag: "drone-a".into(),
+                mavlink_addr: addr.clone(),
+                mavlink_sysid: 1,
+                ..Default::default()
+            },
+            rustcam_drone_proto::link::DeviceAssignment {
+                drone_tag: "drone-b".into(),
+                mavlink_addr: addr,
+                mavlink_sysid: 2,
+                ..Default::default()
+            },
+        ];
+        let endpoints = EndpointRegistry::new();
+
+        let connected =
+            connect_assignments(&cfg, &tx, &pool, &endpoints, &assignments, session()).await;
+
+        assert_eq!(connected, 2, "两架机应共用同一个 tcpin 监听端口");
+        assert!(pool.get("drone-a").is_some());
+        assert!(pool.get("drone-b").is_some());
     }
 
     #[test]

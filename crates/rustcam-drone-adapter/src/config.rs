@@ -33,6 +33,9 @@ fn default_heartbeat_timeout_ms() -> u64 {
 fn default_command_timeout_ms() -> u64 {
     10000
 }
+fn default_connect_timeout_ms() -> u64 {
+    5000
+}
 fn default_source_system() -> u8 {
     255
 }
@@ -79,6 +82,9 @@ pub struct AdapterConfig {
     /// 指令等待 COMMAND_ACK 的默认超时。
     #[serde(default = "default_command_timeout_ms")]
     pub command_timeout_ms: u64,
+    /// 单次飞控建链（拨号）的超时；超时后转后台重试，不阻塞会话启动。
+    #[serde(default = "default_connect_timeout_ms")]
+    pub connect_timeout_ms: u64,
     /// 日志目录（默认 `./logs`）。
     #[serde(default = "default_log_dir")]
     pub log_dir: String,
@@ -104,6 +110,7 @@ impl Default for AdapterConfig {
             heartbeat_interval_secs: default_heartbeat_interval_secs(),
             heartbeat_timeout_ms: default_heartbeat_timeout_ms(),
             command_timeout_ms: default_command_timeout_ms(),
+            connect_timeout_ms: default_connect_timeout_ms(),
             log_dir: default_log_dir(),
             log_level: default_log_level(),
         }

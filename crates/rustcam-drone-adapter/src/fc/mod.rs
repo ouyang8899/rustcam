@@ -9,6 +9,7 @@ pub mod autopilot;
 pub mod command;
 pub mod frame;
 pub mod shared;
+pub mod shared_tcp;
 pub mod state;
 pub mod telemetry;
 
@@ -35,6 +36,7 @@ use autopilot::AutopilotHint;
 use command::{role_of, PendingCommands};
 use frame::FrameProtocol;
 use shared::SharedEndpoint;
+use shared_tcp::SharedTcpEndpoint;
 use state::{StateChange, VehicleState};
 
 pub use shared::EndpointRegistry;
@@ -125,9 +127,65 @@ struct Addressing {
     table: ComponentTable,
 }
 
+/// 一个共享监听端口，可以是 UDP（`udpin`）或 TCP（`tcpin`）。
+#[derive(Clone)]
+enum SharedBus {
+    Udp(Arc<SharedEndpoint>),
+    Tcp(Arc<SharedTcpEndpoint>),
+}
+
+impl SharedBus {
+    fn key(&self) -> &str {
+        match self {
+            SharedBus::Udp(endpoint) => endpoint.key(),
+            SharedBus::Tcp(endpoint) => endpoint.key(),
+        }
+    }
+
+    fn subscribe(
+        &self,
+        sysid: u8,
+        link: &LinkConfig,
+    ) -> (
+        mpsc::UnboundedReceiver<(MavHeader, MavMessage)>,
+        mpsc::UnboundedSender<(MavHeader, MavMessage)>,
+    ) {
+        match self {
+            SharedBus::Udp(endpoint) => endpoint.subscribe(sysid, link),
+            SharedBus::Tcp(endpoint) => endpoint.subscribe(sysid, link),
+        }
+    }
+
+    async fn send(
+        &self,
+        header: &MavHeader,
+        msg: &MavMessage,
+        sysid: u8,
+    ) -> anyhow::Result<()> {
+        match self {
+            SharedBus::Udp(endpoint) => endpoint.send(header, msg, sysid).await,
+            SharedBus::Tcp(endpoint) => endpoint.send(header, msg, sysid).await,
+        }
+    }
+
+    fn release(&self, sysid: u8, route: &mpsc::UnboundedSender<(MavHeader, MavMessage)>) {
+        match self {
+            SharedBus::Udp(endpoint) => endpoint.release(sysid, route),
+            SharedBus::Tcp(endpoint) => endpoint.release(sysid, route),
+        }
+    }
+
+    fn update_stream_protocol(&self, sysid: u8, protocol: FrameProtocol) {
+        match self {
+            SharedBus::Udp(endpoint) => endpoint.update_stream_protocol(sysid, protocol),
+            SharedBus::Tcp(endpoint) => endpoint.update_stream_protocol(sysid, protocol),
+        }
+    }
+}
+
 /// 共享端口上的单机订阅：收发都按该机的 `sysid` 寻址。
 pub struct SharedLink {
-    endpoint: Arc<SharedEndpoint>,
+    bus: SharedBus,
     sysid: u8,
     route: mpsc::UnboundedSender<(MavHeader, MavMessage)>,
     rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<(MavHeader, MavMessage)>>,
@@ -136,7 +194,7 @@ pub struct SharedLink {
 impl SharedLink {
     /// 注销订阅，最后一个订阅者离开时关闭共享端点。
     fn release(&self) {
-        self.endpoint.release(self.sysid, &self.route);
+        self.bus.release(self.sysid, &self.route);
     }
 }
 
@@ -209,7 +267,7 @@ impl FcLink {
                     .map(|_| ())
                     .map_err(|e| anyhow::anyhow!("mavlink send failed: {e}"))
             }
-            FcLink::Shared(link) => link.endpoint.send(header, msg, link.sysid).await,
+            FcLink::Shared(link) => link.bus.send(header, msg, link.sysid).await,
         }
     }
 
@@ -220,7 +278,7 @@ impl FcLink {
                 let mut guard = link.protocol.write().unwrap_or_else(|e| e.into_inner());
                 *guard = protocol;
             }
-            FcLink::Shared(link) => link.endpoint.update_stream_protocol(link.sysid, protocol),
+            FcLink::Shared(link) => link.bus.update_stream_protocol(link.sysid, protocol),
         }
     }
 }
@@ -298,12 +356,55 @@ impl FlightController {
         components: &ComponentTable,
         cfg: &AdapterConfig,
     ) -> anyhow::Result<FlightController> {
+        Self::connect_shared_bus(
+            SharedBus::Udp(endpoint),
+            sysid,
+            drone_tag,
+            expected_compid,
+            link_config,
+            components,
+            cfg,
+        )
+        .await
+    }
+
+    /// 共享 `tcpin` 端口上的单机链路：同一端口可服务多架飞控，按 `sysid` 分派。
+    pub async fn connect_shared_tcp(
+        endpoint: Arc<SharedTcpEndpoint>,
+        sysid: u8,
+        drone_tag: &str,
+        expected_compid: u8,
+        link_config: &LinkConfig,
+        components: &ComponentTable,
+        cfg: &AdapterConfig,
+    ) -> anyhow::Result<FlightController> {
+        Self::connect_shared_bus(
+            SharedBus::Tcp(endpoint),
+            sysid,
+            drone_tag,
+            expected_compid,
+            link_config,
+            components,
+            cfg,
+        )
+        .await
+    }
+
+    async fn connect_shared_bus(
+        bus: SharedBus,
+        sysid: u8,
+        drone_tag: &str,
+        expected_compid: u8,
+        link_config: &LinkConfig,
+        components: &ComponentTable,
+        cfg: &AdapterConfig,
+    ) -> anyhow::Result<FlightController> {
         if sysid == 0 {
             anyhow::bail!("shared endpoint link requires a non-zero sysid");
         }
         let hint = AutopilotHint::parse(&cfg.autopilot)?;
         tracing::info!(
-            address = %endpoint.key(),
+            address = %bus.key(),
             sysid,
             autopilot = %cfg.autopilot,
             drone_tag = %drone_tag,
@@ -312,9 +413,9 @@ impl FlightController {
             signed = link_config.signing.is_some(),
             "subscribing to shared flight controller endpoint"
         );
-        let (rx, route) = endpoint.subscribe(sysid, link_config);
+        let (rx, route) = bus.subscribe(sysid, link_config);
         let link = FcLink::Shared(Arc::new(SharedLink {
-            endpoint,
+            bus,
             sysid,
             route,
             rx: tokio::sync::Mutex::new(rx),
