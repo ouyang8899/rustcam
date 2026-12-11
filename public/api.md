@@ -1,6 +1,16 @@
 # RustCam-Media API 参考
 
-后端 HTTP / WebSocket 接口说明，覆盖 `src/api/http/routes.rs` 中注册的全部 **120 条受保护路由** 与 **15 条公开路由**（含移动眼 19 条）。
+后端 HTTP / WebSocket 接口说明，覆盖 **175 条受保护路由** 与 **21 条公开路由**。
+
+计数口径：**一条路由 = 一个 HTTP 方法 × 一个路径模板**（如 `GET /hook` 与 `POST /hook` 各计一条）。
+`GET /api/v1/vision/servers/{node_id}/tasks` 与 `POST` 同路径，各计一条。
+
+| 来源 | 受保护 | 公开 |
+|---|:---:|:---:|
+| `src/api/http/routes.rs`（`protected_routes` / `public_routes`） | 129 | 20 |
+| `src/drone_gateway/api.rs`（移动眼 REST 网关） | 46 | 0 |
+| `src/drone_gateway/ws.rs`（移动眼 WS） | 0 | 1 |
+| **合计** | **175** | **21** |
 
 - 服务框架：Axum 0.8 + Tokio
 - 默认监听：`0.0.0.0:8081`（见 `config.toml` 的 `[server].port`）
@@ -18,6 +28,7 @@
 - [接口清单](#接口清单)
   - [系统与监控](#系统与监控)
   - [认证与用户权限](#认证与用户权限)
+  - [登录会话管理](#登录会话管理)
   - [设备管理](#设备管理)
   - [通道管理](#通道管理)
   - [云台控制（PTZ）](#云台控制ptz)
@@ -29,16 +40,20 @@
   - [报警](#报警)
   - [媒体服务器](#媒体服务器)
   - [监控墙布局](#监控墙布局)
-  - [设备分组](#设备分组)
+  - [视频轮巡方案](#视频轮巡方案)
+  - [设备分组与设备树](#设备分组与设备树)
   - [行政区划](#行政区划)
   - [GB28181 参考数据](#gb28181-参考数据)
   - [地图设置](#地图设置)
+  - [系统配置](#系统配置)
   - [ONVIF](#onvif)
   - [公开直播](#公开直播)
   - [WebSocket](#websocket)
   - [媒体服务器回调（Hook）](#媒体服务器回调hook)
+- [移动眼（drone）接口](#移动眼drone接口)
 - [调用示例](#调用示例)
 - [已知问题与注意事项](#已知问题与注意事项)
+- [视觉分析（vision）](#视觉分析vision)
 
 ---
 
@@ -104,9 +119,24 @@ GET /api/v1/auth/me
 
 ### 关于 RBAC
 
-项目使用 **Casbin** 做权限建模（模型见 `casbin_model.conf`，策略见 `casbin_policy.csv`），用户 / 角色 / 权限的数据模型与增删改查接口均已落库到 PostgreSQL。
+项目使用 **Casbin** 做权限建模（模型见 `casbin_model.conf`），用户 / 角色 / 权限的数据模型与增删改查接口均已落库到 PostgreSQL。
+Casbin 只负责 matcher 与 effect；**策略（角色 → 权限）从数据库加载**，由 `CasbinManager::reload_from_db()` 在角色 / 权限变更后原子重载。
+仓库根目录的 `casbin_policy.csv` 只是空占位（`p, _, _, _`），不是生效来源。
 
-> ⚠️ **当前版本尚未在 HTTP 层强制执行权限校验**：`CasbinManager::enforce()` 尚未被任何中间件或处理器调用，策略文件目前也只有通配占位。因此只要持有合法 access token，即可访问全部受保护接口（包括用户与权限管理接口）。详见[已知问题](#已知问题与注意事项)。
+权限点对象（`obj`）与生效范围：
+
+| 对象 | 校验位置 | 覆盖接口 |
+|---|---|---|
+| `user` / `role` | `auth/handlers.rs` 的 `require_permission` | `/users/*`、`/roles/*`、`/permissions/*` |
+| `drone` | `drone_gateway/auth.rs` 的 `authorize` 中间件 | 全部 `/api/v1/drone/*` |
+| `vision` | `vision/permissions.rs` 的 `vision_permission_layer` | 全部 `/api/v1/vision/*` |
+| `tour` | `tour_handler.rs` 的 `require_tour_permission` | 全部 `/api/v1/tour-schemes/*` |
+| `system` | `system_handler.rs` 的 `require_system_permission` | `/api/v1/system/config*` |
+
+标记为超级用户的账号直接放行，不逐条查策略。
+
+> ⚠️ **权限校验尚未覆盖全部受保护接口**：设备、通道、流、录像、报警、媒体服务器等业务域目前只校验 JWT，
+> 不校验 Casbin 权限点——持有合法 access token 即可访问。详见[已知问题](#已知问题与注意事项)。
 
 ---
 
@@ -130,7 +160,7 @@ GET /api/v1/auth/me
 |------|--------|----------|
 | 400 | 400 | 参数非法（缺少必填字段、枚举值非法、分页越界） |
 | 401 | 401 | 缺少 / 无效 / 过期的 Authorization 头，口令错误 |
-| 403 | 403 | 权限不足（模型已预留，当前未启用） |
+| 403 | 403 | 权限不足（RBAC 已对 `user` / `role`、`drone`、`vision`、`tour`、`system` 生效） |
 | 404 | 404 | 设备、通道、流、录像、角色等资源不存在 |
 | 500 | 500 | 内部错误、数据库错误 |
 | 502 | 502 | 媒体服务器（ZLMediaKit / SRS / XIU）调用失败 |
@@ -228,17 +258,40 @@ GET /api/v1/alarms?device_tag=xxx&page=1&page_size=20
 | GET | `/api/v1/auth/me` | 当前登录用户信息 | 🔒 |
 | GET | `/api/v1/users` | 用户列表（`password_hash` 已被掩码为 `***`） | 🔒 |
 | POST | `/api/v1/users` | 创建用户，请求体 `{username, password, role_ids?}` | 🔒 |
-| GET | `/api/v1/users/{id}` | 用户详情（`id` 为 UUID），返回 `UserWithRoles` | 🔒 |
+| GET | `/api/v1/users/{id}` | 用户详情（`{id}` 为 UUID），返回 `UserWithRoles` | 🔒 |
 | PUT | `/api/v1/users/{id}` | 更新用户，请求体 `{username?, password?}` | 🔒 |
 | DELETE | `/api/v1/users/{id}` | 删除用户 | 🔒 |
 | PUT | `/api/v1/users/{id}/roles` | 分配角色，请求体 `{role_ids: [uuid]}` | 🔒 |
+| PUT | `/api/v1/users/{id}/super` | 设置超级用户标志，请求体 `{is_super: bool}`。仅超级用户可改；变更后吊销目标用户全部会话 | 🔒 |
 | GET | `/api/v1/roles` | 角色列表 | 🔒 |
 | POST | `/api/v1/roles` | 创建角色，请求体 `{name, description?, permission_ids?}` | 🔒 |
+| GET | `/api/v1/roles/{id}` | 角色详情 | 🔒 |
+| PUT | `/api/v1/roles/{id}` | 更新角色 | 🔒 |
+| DELETE | `/api/v1/roles/{id}` | 删除角色 | 🔒 |
 | PUT | `/api/v1/roles/{id}/permissions` | 设置角色权限，请求体 `{permission_ids: [uuid]}` | 🔒 |
+| PUT | `/api/v1/roles/{id}/parents` | 设置角色继承（父角色），请求体 `{parent_role_ids: [uuid]}`。成环时返回 400 | 🔒 |
 | GET | `/api/v1/permissions` | 权限列表 | 🔒 |
 | POST | `/api/v1/permissions` | 创建权限，请求体 `{name, description?}` | 🔒 |
+| PUT | `/api/v1/permissions/{id}` | 更新权限 | 🔒 |
+| DELETE | `/api/v1/permissions/{id}` | 删除权限 | 🔒 |
 
-> 当前未提供角色的修改 / 删除接口，也没有权限的修改 / 删除接口。
+角色 / 权限 / 角色继承变更后会立即触发 `CasbinManager::reload_from_db()` 原子重载策略，改动无需重启即生效。
+
+### 登录会话管理
+
+会话存于数据库；JWT 载荷带 `sid`，中间件据此校验会话是否仍有效（被吊销或过期返回 401）。
+
+| 方法 | 路径 | 说明 | 鉴权 |
+|------|------|------|:----:|
+| POST | `/api/v1/auth/logout` | 注销当前会话（吊销 `sid`） | 🔒 |
+| GET | `/api/v1/auth/sessions` | 当前登录用户的会话列表，`?limit?`、`?offset?` | 🔒 |
+| GET | `/api/v1/auth/sessions/all` | 全部用户的活跃会话列表。**仅超级用户** | 🔒 |
+| DELETE | `/api/v1/auth/sessions/{id}` | 吊销指定会话 | 🔒 |
+| POST | `/api/v1/ws/ticket` | 签发一次性 WebSocket 票据，供无 `Authorization` 头的 WS 连接使用 | 🔒 |
+
+`GET /api/v1/auth/sessions` 的归属一律取自令牌，不接受调用方指定用户；`GET /api/v1/auth/sessions/all` 例外，仅超级用户可查。
+
+`/api/v1/ws/ticket` 返回 `{ticket, expires_in_secs}`，票据一次性、默认 60 秒过期，绑定签发时的权限范围。
 
 ### 设备管理
 
@@ -400,11 +453,27 @@ PTZ 请求体：
 
 `LayoutItem` = `{id, row, col, row_span, col_span, label?}`。
 
-### 设备分组
+### 视频轮巡方案
+
+视频轮巡（tour）方案由桌面客户端「视频轮询」插件使用，后端负责存储与权限校验。
+
+| 方法 | 路径 | 说明 | 鉴权 |
+|------|------|------|:----:|
+| GET | `/api/v1/tour-schemes` | 轮巡方案列表 | 🔒 |
+| POST | `/api/v1/tour-schemes` | 新建轮询方案 | 🔒 |
+| GET | `/api/v1/tour-schemes/{id}` | 轮询方案详情（`{id}` 为数字 ID） | 🔒 |
+| PUT | `/api/v1/tour-schemes/{id}` | 更新轮询方案 | 🔒 |
+| DELETE | `/api/v1/tour-schemes/{id}` | 删除轮询方案 | 🔒 |
+
+全部接口校验 `tour:view` / `tour:manage` 权限点（对象 `tour`），权限不足返回 403。
+数据落库表 `video_tour_schemes`（`sql/migrate_video_tour.sql`），权限点由 `sql/migrate_tour_permissions.py` 播种。
+
+### 设备分组与设备树
 
 | 方法 | 路径 | 说明 | 鉴权 |
 |------|------|------|:----:|
 | GET | `/api/v1/groups/tree` | 分组树 | 🔒 |
+| GET | `/api/v1/device-tree` | 设备树（分组与设备合并的层级视图） | 🔒 |
 | GET | `/api/v1/groups` | 分组列表 | 🔒 |
 | POST | `/api/v1/groups` | 创建分组，请求体 `{name, parent_id?, sort_order?}` | 🔒 |
 | PUT | `/api/v1/groups/{id}` | 更新分组 | 🔒 |
@@ -417,6 +486,7 @@ PTZ 请求体：
 |------|------|------|:----:|
 | GET | `/api/v1/regions` | 行政区划列表，`?parent=` 指定父级编码（缺省返回根节点） | 🔒 |
 | GET | `/api/v1/regions/tree` | 行政区划树 | 🔒 |
+| GET | `/api/v1/regions/unassigned-count` | 未分配到任何行政区划的设备数量 | 🔒 |
 
 `Region` = `{code, name, level, parent_code?, province_name?, city_name?, district_name?, device_count}`。
 
@@ -434,6 +504,15 @@ PTZ 请求体：
 | PUT | `/api/v1/settings/map` | 更新地图配置（字段均可选） | 🔒 |
 
 `MapSettings` = `{browser_tms_url, client_tms_url, wfs_url, browser_min_zoom, browser_max_zoom, client_min_zoom, client_max_zoom, updated_at}`。
+
+### 系统配置
+
+运行时配置只读接口。默认脱敏返回连接串中的密码；明文需要 `system:config` 权限（对象 `system`）。
+
+| 方法 | 路径 | 说明 | 鉴权 |
+|------|------|------|:----:|
+| GET | `/api/v1/system/config` | 数据库与 Redis 连接串，密码默认打码 | 🔒 |
+| GET | `/api/v1/system/config/secret` | 同上，但返回未打码的明文 | 🔒 |
 
 ### ONVIF
 
@@ -458,6 +537,7 @@ PTZ 请求体：
 |------|------|------|:----:|
 | GET (WS) | `/ws` | 服务端事件广播（报警、流状态变化等） | 🔓 |
 | GET (WS) | `/ws/audio-talk/{device_id}/{channel_id}` | 语音对讲通道，路径参数为 device_tag + channel_id | 🔓 |
+| GET (WS) | `/ws/drone/{kind}` | 移动眼事件流，`kind` ∈ `telemetry` / `alerts` / `commands` / `control` / `events` | 🎫 |
 
 **事件推送 `/ws`**：服务端主动推送 JSON 文本帧。
 
@@ -467,6 +547,11 @@ PTZ 请求体：
 - 服务端回复 `{"status":"ready"|"error","message":"..."}`
 - 随后二进制帧承载线性 PCM（16 kHz），服务端转 G711 PCMA 经 GB28181 / ONVIF 反向通道下发
 - 仅支持 **GB28181** 与 **ONVIF** 两种协议，其他协议会返回错误 JSON 后关闭连接
+
+**移动眼事件流 `/ws/drone/{kind}`**：
+
+- 不读 `Authorization` 头，用一次性票据鉴权：先 `POST /api/v1/drone/ws-ticket` 取票据，再 `?ticket=` 升级
+- 票据在签发时绑定了可订阅的消息类型，越权订阅返回 403，票据过期或已核销返回 401
 
 ### 媒体服务器回调（Hook）
 
@@ -603,19 +688,30 @@ ws.onmessage = (e) => console.log(JSON.parse(e.data))
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
+| GET | `/api/v1/drone/ping` | 控制面探活，未就绪返回 503 |
 | GET | `/api/v1/drone/drones` | 无人机列表（含在线状态、最新遥测、业务档案） |
 | POST | `/api/v1/drone/drones` | 新增/更新无人机档案 |
 | GET/PUT/DELETE | `/api/v1/drone/drones/{drone_tag}` | 无人机详情 / 更新档案 / 删除档案（同时删除其航线） |
 | GET/POST | `/api/v1/drone/drones/{drone_tag}/cameras` | 关联相机列表 / 新增关联 |
 | DELETE | `/api/v1/drone/drones/{drone_tag}/cameras/{camera_device_tag}` | 删除相机关联 |
-| GET | `/api/v1/drone/{drone_tag}/telemetry` | 最新遥测（亦支持 `/devices/{drone_tag}/telemetry`） |
+| GET | `/api/v1/drone/devices` | 无人机列表别名（`/drones` 的同义路径） |
+| GET | `/api/v1/drone/devices/{drone_tag}` | 无人机详情别名 |
+| GET | `/api/v1/drone/adapters` | 接入适配器列表（`?include_disabled?` 决定是否含已停用项） |
+| POST | `/api/v1/drone/adapters` | 新建接入适配器，`adapter_id` 已存在返回 409 |
+| GET/PUT/DELETE | `/api/v1/drone/adapters/{adapter_id}` | 适配器详情 / 更新 / 停用（软删除） |
+| POST | `/api/v1/drone/adapters/{adapter_id}/restore` | 恢复已停用的适配器 |
+| GET | `/api/v1/drone/{drone_tag}/telemetry` | 最新遥测 |
+| GET | `/api/v1/drone/devices/{drone_tag}/telemetry` | 最新遥测（`/devices` 前缀别名） |
 | POST | `/api/v1/drone/{drone_tag}/command` | 下发飞行/云台/相机指令（见下方「指令参数」） |
-| GET | `/api/v1/drone/commands/{cmd_id}` | 指令状态（亦支持 `/{drone_tag}/commands/{cmd_id}`） |
+| GET | `/api/v1/drone/commands/{cmd_id}` | 指令状态 |
+| GET | `/api/v1/drone/{drone_tag}/commands/{cmd_id}` | 指令状态（带 `drone_tag` 前缀的别名） |
 | GET/POST | `/api/v1/drone/routes` | 航线列表 / 新建（`drone_tag?` 过滤） |
 | PUT/DELETE | `/api/v1/drone/routes/{id}` | 更新 / 删除航线 |
 | POST | `/api/v1/drone/routes/{id}/execute` | 执行航线（顺序下发 goto，`drone_tag?`） |
-| GET/POST | `/api/v1/drone/fences` | 围栏列表 / 新建（`/geofences` 为同义别名） |
+| GET/POST | `/api/v1/drone/fences` | 围栏列表 / 新建 |
 | PUT/DELETE | `/api/v1/drone/fences/{id}` | 更新 / 删除围栏 |
+| GET/POST | `/api/v1/drone/geofences` | 围栏列表 / 新建（`/fences` 的同义别名） |
+| PUT/DELETE | `/api/v1/drone/geofences/{id}` | 更新 / 删除围栏（`/fences` 的同义别名） |
 | GET | `/api/v1/drone/alerts` | 告警记录（`drone_tag?`、`limit?`） |
 | GET | `/api/v1/drone/audits` | 审计记录（`drone_tag?`、`limit?`） |
 | GET | `/api/v1/drone/replay` | 轨迹回放（`drone_tag`、`start_ms?`、`end_ms?`、`limit?`） |
@@ -791,7 +887,7 @@ Ticket 一次性，断开重连需重新申请。
 
 ## 已知问题与注意事项
 
-1. **RBAC 未在 HTTP 层生效**：`CasbinManager::enforce()` 未被任何中间件或处理器调用，`AuthError::PermissionDenied`（403）也从未被构造。当前任何合法 access token 都能访问全部受保护接口，包括 `/api/v1/users`、`/api/v1/roles`、`/api/v1/permissions`。策略文件 `casbin_policy.csv` 目前也只有通配占位。
+1. **RBAC 仅覆盖部分业务域**：`CasbinManager::enforce()` 已在 `user` / `role`、`drone`、`vision`、`tour`、`system` 五个对象上生效，越权返回 403；但**设备、通道、流、录像、报警、媒体服务器、监控墙等业务域仍只校验 JWT**，持有合法 access token 即可访问。策略来源是数据库（`CasbinManager::reload_from_db()`），仓库根目录的 `casbin_policy.csv` 只是空占位，不是生效来源。
 
 2. **`/api/v1/devices/{id}` 的路径参数语义不一致**：
    - `GET` / `DELETE` / `play` / `playback` / `config` / `stop` / `start` / `channels` 使用 **device_tag 字符串**
@@ -810,7 +906,7 @@ Ticket 一次性，断开重连需重新申请。
 
 8. **未注册的处理器**：`src/api/http/handlers/` 下已实现但未挂载路由的接口包括设备级 PTZ 全套（`ptz_control`、`ptz_presets` 增删改查、`ptz_status`）、`GET /api/v1/devices/{id}/play-links`、`GET /api/v1/channels/by-device/{device_tag}` 等。
 
-9. **前端字段名与后端不一致**：`PUT /api/v1/users/{id}/roles` 前端发送 `{roles}`，后端要求 `{role_ids: [uuid]}`；`PUT /api/v1/roles/{id}/permissions` 前端发送 `{permissions}`，后端要求 `{permission_ids: [uuid]}`。
+9. **前端字段名与后端已对齐**：`PUT /api/v1/users/{id}/roles` 发送 `{role_ids: [uuid]}`、`PUT /api/v1/roles/{id}/permissions` 发送 `{permission_ids: [uuid]}`、`PUT /api/v1/roles/{id}/parents` 发送 `{parent_role_ids: [uuid]}`，均与后端请求体一致。
 
 10. **无 OpenAPI 描述文件**：仓库中没有 `utoipa` / `paperclip` / `swagger.json`，接口契约仅由 `src/api/http/routes.rs` 的路由表与本文档维护。新增或修改接口时请同步更新本文档。
 

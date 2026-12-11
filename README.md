@@ -27,7 +27,8 @@
 | 云台控制 | PTZ 协议支持、预置位管理 |
 | 流媒体 | 集群部署、多服务器适配 (ZLMediKit/SRS/Xiu) |
 | 电子地图 | MapLibre GL JS 地图、设备标记聚合、状态筛选、设备加载 |
-| 用户权限 | JWT 认证、RBAC 权限控制（角色 / 权限 / 角色继承，策略存数据库） |
+| 视频轮询 | 轮巡方案编排、批量巡检、设备锁定与切换间隔 |
+| 用户权限 | JWT 认证、RBAC 权限控制（角色 / 权限 / 角色继承，策略存数据库）、登录会话管理 |
 | 移动眼 | 无人机等移动视频源接入，与固定摄像机共用同一套录像、告警与证据链（建设中） |
 | 视觉分析 | 节点注册与任务转发、画面质量指标与目标识别、分析记录与视觉告警 |
 
@@ -37,9 +38,11 @@
 
 | 层级 | 技术 |
 |------|------|
-| 协议 | RTSP、GB28181、ONVIF、WebSocket |
+| 协议 | RTSP、GB28181、ONVIF、WebSocket、MAVLink |
 | 认证 | JWT + Casbin |
-| 存储 | Redis (缓存) + PostgreSQL/PostGIS (业务与档案) + TimescaleDB (遥测时序) |
+| 通信 | Axum + Tokio（HTTP / WebSocket）、tonic + gRPC（移动眼控制面） |
+| 存储 | Redis (缓存与租约) + PostgreSQL/PostGIS (业务与档案) + TimescaleDB (遥测时序) |
+| 视觉 | OpenCV + ONNX Runtime |
 
 ### 前端 (Vue)
 
@@ -48,6 +51,7 @@
 | 框架 | Vue 3 + Element Plus |
 | 状态 | Pina |
 | 图表 | ECharts + Vue-ECharts |
+| 地图 | MapLibre GL JS（2D）、Cesium（3D 地球） |
 | 视频 | flv.js、hls.js、video.js |
 | 构建 | Vite |
 
@@ -58,10 +62,17 @@
 | 框架 | Qt 5/6 |
 | 构建 | CMake |
 | 音视频 | FFmpeg |
+| 架构 | 插件化（实时视频 / 录像回放 / 电子地图 / 告警 / 视频轮询 / 系统设置）、CEF 地图与独立浏览器子进程 |
 
 ## 系统架构
 
-后端采用 **Axum + Tokio** 分层架构：HTTP 处理器 → 应用服务 → 领域模型/端口 → 基础设施实现；协议侧通过 `SignalAdapter` 统一抽象 GB28181 / ONVIF / RTSP / WebSocket；传输与媒体数据面（`src/transport` + `src/media`）负责 SIP 信令与 RTP 收发，并通过 **MediaNode** 中间件链完成 G711 ⇄ PCM 转换与重采样，支撑 GB28181 广播 / ONVIF Backchannel 语音对讲；媒体侧通过 `MediaServerAdapter` 对接 ZLMediaKit / SRS / XIU。
+平台由三个可独立部署的子系统组成：
+
+**RustCam 后端（`rustcam-server`）** —— 采用 **Axum + Tokio** 分层架构：HTTP 处理器 → 应用服务 → 领域模型/端口 → 基础设施实现；协议侧通过 `SignalAdapter` 统一抽象 GB28181 / ONVIF / RTSP / WebSocket；传输与媒体数据面（`src/transport` + `src/media`）负责 SIP 信令与 RTP 收发，并通过 **MediaNode** 中间件链完成 G711 ⇄ PCM 转换与重采样，支撑 GB28181 广播 / ONVIF Backchannel 语音对讲；媒体侧通过 `MediaServerAdapter` 对接 ZLMediaKit / SRS / XIU。
+
+**移动眼控制面（`rustcam-drone-service`）** —— 独立进程，通过 gRPC `:50051` 接入后端的 `src/drone_gateway` 网关；机载侧 `rustcam-drone-adapter` 经 gRPC 双向流对接控制面，再以 MAVLink 连到 PX4 / ArduPilot 飞控；`rustcam-drone-sim` 提供无飞控时的模拟机体，`rustcam-drone-conformance` 用同一套用例分别跑模拟器与真机并做基线对比。
+
+**视觉分析节点（`rustcam-vision-server`）** —— 独立进程，通过 HTTP `:50061` 与平台通信：节点向平台注册并上报分析结果，平台按节点标识转发任务与健康检查；节点侧引擎可插拔（`ort` / `opencv_onnx` / `noop`）。
 
 ![RustCam-Media 系统架构](./public/architecture.png)
 
@@ -71,6 +82,7 @@
 
 - 视觉节点以唯一节点标识注册，平台按该标识转发健康检查与任务，节点列表与前端选择统一使用该标识。
 - 分析引擎按任务选用、彼此独立：默认引擎同时提供画面质量指标与目标识别能力（识别需配套模型资源），也可仅启用画面质量指标分析。
+- 节点侧与平台侧双向校验共享令牌 `X-Vision-Token`；查询与任务转发接口另需平台 JWT，并按 `vision:view` / `vision:manage` 授权。
 
 ## 移动眼（Mobile Eye）
 
@@ -93,6 +105,8 @@ RustCam 正在把监控域从**固定点位**扩展到**会动的视点**——�
 |---|---|
 | `rustcam-drone-service` | 独立控制面进程：设备注册、遥测、控制权仲裁、指令状态机、围栏风控与事件广播 |
 | `rustcam-drone-adapter` | 机载适配进程：对接 PX4 / ArduPilot 等飞控，把无人机同时接入"视频源"与"移动设备"两个维度 |
+| `rustcam-drone-sim` | MAVLink 机体模拟器：无真实飞控时的端到端测试载体 |
+| `rustcam-drone-conformance` | 飞控一致性测试执行器：同一套用例分别跑模拟器与真机并做基线对比 |
 | `rustcam-server` | 唯一对外入口：JWT + RBAC 鉴权、`/api/v1/drone/*` REST 网关、`/ws/drone/*` 实时推送 |
 | GB28181 / RTSP 接入 | 机载摄像头以标准协议接入，视频、录像、回放、监控墙零改动复用 |
 
@@ -116,6 +130,9 @@ RustCam 正在把监控域从**固定点位**扩展到**会动的视点**——�
 | 真实 MAVLink 飞控接入（PX4 / ArduPilot）、遥测去重与指令回执 | ✅ 完成 |
 | 移动眼前端：无人机档案、Cesium 3D 实时飞行、航线规划、电子围栏、告警审计、轨迹回放 | ✅ 完成 |
 | 控制权仲裁 / 围栏风控 / 指令状态机 / 审计留痕 | ✅ 完成 |
+| 链路身份与接入适配器管理（`adapter_id` 绑定、MAVLink 2 签名密钥、档案登记与启停） | ✅ 完成 |
+| 机载相机关联（无人机 ↔ 摄像机） | ✅ 完成 |
+| 飞控一致性测试（模拟器与真机基线对比） | ✅ 完成 |
 | 模板化场景、移动眼与监控墙联动演示 | 🔄 进行中 |
 
 ### 快速接入（PX4 / ArduPilot）
@@ -175,8 +192,9 @@ reconnect_max_secs = 30
 | `rustcam-server` | 标准输出 | `logs/rustcam.log.<小时戳>` |
 | `rustcam-drone-service` | 标准输出 | `logs/drone-service.<小时戳>` |
 | `rustcam-drone-adapter` | 标准输出 | `logs/drone-adapter.<小时戳>` |
+| `rustcam-vision-server` | 标准输出 | 默认无文件（`vision.toml` 的 `log_dir` 留空） |
 
-日志目录与级别可分别通过配置项 `log_dir` / `log_level` 或环境变量 `DRONE_LOG_DIR` / `DRONE_LOG_LEVEL`（adapter 用 `ADAPTER_LOG_DIR` / `ADAPTER_LOG_LEVEL`）覆盖。
+日志目录与级别可分别通过配置项 `log_dir` / `log_level` 或环境变量 `DRONE_LOG_DIR` / `DRONE_LOG_LEVEL`（adapter 用 `ADAPTER_LOG_DIR` / `ADAPTER_LOG_LEVEL`，视觉服务用 `VISION_LOG_DIR` / `VISION_LOG_LEVEL`）覆盖。
 
 ## 截图预览
 
@@ -234,8 +252,6 @@ reconnect_max_secs = 30
 
 ![媒体服务器管理](./screenshot/2026-10-29/媒体服务器.png)
 
-- 视觉检测：侧栏「视觉检测」分组提供服务器状态、任务管理、分析记录与视觉告警；节点按唯一标识注册，前端经平台转发访问已注册节点。
-
 **报警记录**
 
 ![报警记录](./screenshot/2026-10-29/报警记录.png)
@@ -263,6 +279,10 @@ reconnect_max_secs = 30
 **权限管理**
 
 ![权限管理](./screenshot/2026-10-29/管理-权限管理.png)
+
+### 视觉分析
+
+侧栏「视觉检测」分组提供节点服务器状态、任务管理、分析记录与视觉告警；节点按唯一标识注册，前端经平台转发访问已注册节点。
 
 ### 桌面客户端 (Qt)
 
@@ -342,7 +362,9 @@ reconnect_max_secs = 30
 
 ## API 说明
 
-后端基于 Axum 暴露 HTTP + WebSocket 接口，业务接口统一前缀 `/api/v1`，共 **102 条受保护路由** 与 **14 条公开路由**。完整接口清单（按业务域分组、含请求体与响应字段）见 **[`public/api.md`](./public/api.md)**。
+后端基于 Axum 暴露 HTTP + WebSocket 接口，业务接口统一前缀 `/api/v1`，共 **175 条受保护路由** 与 **21 条公开路由**。计数口径为「一个 HTTP 方法 × 一个路径模板」。
+
+完整接口清单（按业务域分组、含请求体与响应字段）见 **[`public/api.md`](./public/api.md)**。
 
 ### 认证
 
@@ -375,13 +397,14 @@ curl -s "http://127.0.0.1:8081/api/v1/devices?limit=20" \
 
 ### 接口分组速览
 
-**受保护路由（108 条，需携带 JWT）**
+**受保护路由（175 条，需携带 JWT）**
 
 | 分组 | 端点数 | 主要端点 |
 |------|:------:|----------|
-| 用户 / 角色 / 权限 | 11 | `GET/POST /users`、`PUT /users/{id}/roles`、`GET/POST /roles`、`PUT /roles/{id}/permissions`、`GET/POST /permissions` |
+| 用户 / 角色 / 权限 | 18 | `GET/POST /users`、`PUT /users/{id}/roles`、`PUT /users/{id}/super`、`GET/POST /roles`、`PUT /roles/{id}/permissions`、`PUT /roles/{id}/parents`、`GET/POST /permissions` |
+| 登录会话 / 当前用户 | 5 | `GET /auth/me`、`POST /auth/logout`、`GET /auth/sessions`、`GET /auth/sessions/all`、`DELETE /auth/sessions/{id}` |
 | 设备 | 13 | `GET/POST /devices`、`POST /devices/{id}/play`、`GET /devices/{id}/config` |
-| 通道 | 7 | `GET/POST /channels`、`GET /channels/{device_tag}/{channel_tag}/status` |
+| 通道 | 7 | `GET/POST /channels`、`GET /channels/{d}/{c}/status`、`POST /channels/{d}/{c}/start` |
 | 云台 PTZ | 6 | `POST /channels/{d}/{c}/ptz`、`GET/POST/PUT/DELETE /channels/{d}/{c}/ptz/presets` |
 | 流 | 9 | `GET/POST /streams`、`GET /streams/{id}/play`、`POST /streams/{id}/restart` |
 | 会话 | 1 | `GET /sessions` |
@@ -391,16 +414,19 @@ curl -s "http://127.0.0.1:8081/api/v1/devices?limit=20" \
 | 报警 | 2 | `GET /alarms`、`PUT /alarms/{id}/processed` |
 | 媒体服务器 | 10 | `GET/POST /servers`、`GET /servers/{tag}/status`、`POST /servers/{tag}/enable` |
 | 监控墙布局 | 6 | `GET/POST /layouts`、`PUT /layouts/{id}/default` |
-| 设备分组 | 6 | `GET /groups/tree`、`POST /groups`、`PUT /devices/{id}/group` |
-| 行政区划 | 2 | `GET /regions`、`GET /regions/tree` |
+| 视频轮巡方案 | 5 | `GET/POST /tour-schemes`、`PUT/DELETE /tour-schemes/{id}` |
+| 设备分组 / 设备树 | 7 | `GET /groups/tree`、`GET /device-tree`、`POST /groups`、`PUT /devices/{id}/group` |
+| 行政区划 | 3 | `GET /regions`、`GET /regions/tree`、`GET /regions/unassigned-count` |
 | ONVIF | 6 | `POST /onvif/discover`、`POST /onvif/probe`、`POST /onvif/devices` |
 | 地图设置 | 2 | `GET/PUT /settings/map` |
+| 系统配置 | 2 | `GET /system/config`、`GET /system/config/secret` |
 | 仪表盘 / 缓存管理 | 2 | `GET /dashboard`、`POST /admin/reload-cache` |
 | GB28181 参考数据 | 1 | `GET /gb28181/ref-data` |
-| 当前用户 | 1 | `GET /auth/me` |
+| WS 票据 | 1 | `POST /ws/ticket` |
 | 视觉分析 | 6 | `GET /vision/nodes`、`GET /vision/results`、`GET/POST /vision/servers/{node_id}/tasks` |
+| 移动眼网关 | 46 | `GET/POST /drone/drones`、`GET /drone/adapters`、`POST /drone/{drone_tag}/command`、`GET/POST /drone/routes`、`GET/POST /drone/fences`、`POST /drone/control/*` |
 
-**公开路由（17 条，无需认证）**
+**公开路由（21 条，无需 JWT）**
 
 | 分组 | 端点数 | 路径 |
 |------|:------:|------|
@@ -408,10 +434,11 @@ curl -s "http://127.0.0.1:8081/api/v1/devices?limit=20" \
 | 健康 / 指标 / 统计 / 根路径 | 4 | `GET /`、`/api/v1/health`、`/api/v1/metrics`、`/api/v1/stats` |
 | 公开直播 | 1 | `GET /api/v1/public/streams` |
 | 地图 WFS 代理 | 1 | `GET /api/v1/proxy/wfs` |
-| 媒体服务器 Hook | 3 | `/hook`、`/hook/{event_name}`、`/hook/{server_type}/{event_name}` |
+| 媒体服务器 Hook | 6 | `GET,POST /hook`、`/hook/{event_name}`、`/hook/{server_type}/{event_name}` |
 | 外部告警上报 | 1 | `POST /alarm/{stream_key}` |
 | WebSocket | 2 | `/ws`（事件推送）、`/ws/audio-talk/{device_tag}/{channel_id}`（语音对讲） |
 | 视觉分析接入 | 3 | `POST /vision/ingest`、`POST /vision/nodes`、`POST /vision/nodes/{node_id}/heartbeat` |
+| 移动眼 WS | 1 | `GET /ws/drone/{kind}`（一次性票据鉴权） |
 
 ## 模块进度
 
@@ -439,13 +466,19 @@ curl -s "http://127.0.0.1:8081/api/v1/devices?limit=20" \
 | **移动眼** | 设备注册与心跳 | ✅ 完成 | adapter 注册、心跳、指数退避重连 |
 | **移动眼** | MAVLink 飞控接入 | ✅ 完成 | PX4 / ArduPilot 自动识别、遥测聚合、指令与 ACK |
 | **移动眼** | 遥测影子与事件流 | ✅ 完成 | 去重/乱序过滤、EventService 广播、指令超时回收 |
-| **移动眼** | 前端地图随动 | ✅ 完成 | 2D/3D 视图与轨迹回放 |
+| **移动眼** | 前端地图随动 | ✅ 完成 | 2D/3D 视图与轨迹回放（Cesium） |
 | **移动眼** | 控制权仲裁与围栏 | ✅ 完成 | Redis Lua 租约跨实例互斥、指令状态机、围栏风控与告警去抖 |
+| **移动眼** | 链路身份与接入适配器 | ✅ 完成 | adapter_id 绑定、MAVLink 2 签名密钥、档案登记与启停 |
+| **移动眼** | 机载相机关联 | ✅ 完成 | 无人机与摄像机双向关联，视频链路零改动复用 |
+| **移动眼** | 飞控一致性测试 | ✅ 完成 | rustcam-drone-conformance：模拟器与真机跑同一套用例并做基线对比 |
 | **传输** | TCP Server | ✅ 完成 | TCP传输模式 |
 | **传输** | UDP Server | ✅ 完成 | UDP传输模式 |
 | **传输** | TLS/SSL | 🔄 部分 | 客户端（ONVIF 设备侧、桌面端）支持 https/wss；服务端未内置 TLS 监听，需前置反代终止 |
 | **视觉分析** | 节点注册与转发 | ✅ 完成 | 以唯一节点标识注册，平台按标识转发健康检查与任务 |
 | **视觉分析** | 分析引擎 | ✅ 完成 | 默认引擎提供画面指标与目标识别能力，亦可仅启用画面指标分析 |
+| **视觉分析** | ONNX / YOLO 识别 | ✅ 完成 | ort 引擎加载模型做目标检测，opencv_onnx 引擎做画面指标 |
+| **认证** | 登录会话管理 | ✅ 完成 | 会话落库、注销、吊销、超级用户查看全部会话 |
+| **前端** | 视频轮询 | ✅ 完成 | 后端轮巡方案 API + 桌面端「视频轮询」插件 |
 
 ## 项目结构
 
@@ -454,22 +487,42 @@ RUSTCAM/
 ├── crates/                     # Rust workspace
 │   ├── rustcam-media/          # 媒体与信令库：HTTP API、协议、领域模型
 │   │   └── src/
+│   │       ├── api/            # HTTP 路由与处理器
+│   │       ├── application/    # 应用服务层
+│   │       ├── domain/         # 领域模型
+│   │       ├── infrastructure/ # 数据库、Redis、事件总线、集群
+│   │       ├── protocol/       # GB28181 / ONVIF / RTSP 适配
+│   │       ├── transport/      # SIP TCP / UDP 信令
+│   │       ├── media/          # RTP、MediaNode 中间件链
+│   │       ├── drone_gateway/  # 移动眼 REST + WS 网关
+│   │       ├── vision/         # 视觉分析网关（注册 / 转发 / 落库）
+│   │       └── auth/           # JWT、Casbin、会话
 │   ├── rustcam-server/         # 服务端可执行程序
 │   ├── rustcam-drone-service/  # 移动视点控制面（独立进程）
 │   ├── rustcam-drone-adapter/  # 机载适配：飞控桥接与注册
 │   ├── rustcam-drone-sim/      # MAVLink 机体模拟器（测试/演示）
 │   ├── rustcam-drone-proto/    # 移动视点 gRPC 契约
-│   ├── rustcam-vision-server/  # 视觉分析服务（画面指标 + 可插拔引擎/取帧源）
-│   └── rustcam-drone-core/     # 共享类型与常量
+│   ├── rustcam-drone-core/     # 共享类型与常量
+│   ├── rustcam-drone-fc/       # 飞控协议契约（链路参数、模式编码、前置条件）
+│   ├── rustcam-drone-conformance/ # 飞控一致性测试执行器（模拟器 vs 真机基线）
+│   ├── rustcam-vision-core/    # 视觉分析 DTO 与校验
+│   └── rustcam-vision-server/  # 视觉分析服务（画面指标 + 可插拔引擎/取帧源）
 ├── frontend/                   # Vue 前端
 │   └── src/
-│       └── views/drone/        # 无人机 / 实时飞行 / 航线 / 围栏 / 告警审计
+│       ├── views/drone/        # 无人机 / 实时飞行 / 航线 / 围栏 / 告警审计
+│       └── views/vision/       # 视觉节点 / 任务 / 分析记录 / 视觉告警
 ├── testenv/                    # 移动眼测试环境（启动/停止脚本、截图）
 │   ├── start.ps1
 │   ├── stop.ps1
 │   └── README.txt
 ├── clientapp/                  # Qt 桌面版
+│   ├── rustcam_plugins/        # 插件：实时视频 / 录像回放 / 电子地图 / 告警 / 视频轮询 / 系统设置
+│   ├── browser/                # rustcam-browser：CEF 浏览器子进程
 │   └── src/
+├── conformance/                 # 飞控一致性测试配置与协议支持矩阵
+│   ├── protocol-support.md
+│   ├── px4-sim.toml
+│   └── px4-live.toml
 ├── public/                     # 对外文档
 │   ├── api.md                  # API 参考
 │   ├── architecture.mmd        # 架构图
@@ -555,14 +608,23 @@ refresh_token_expire_days = 30
 # 移动眼控制面地址（缺省 http://127.0.0.1:50051）
 [drone]
 service_addr = "http://127.0.0.1:50051"
+
+# 视觉分析（平台侧）。默认关闭；启用后平台才接受节点注册与上报。
+[vision]
+enabled = false
+ingest_token = ""                        # 节点上报用的共享令牌，留空则拒绝写入
+node_heartbeat_interval_secs = 10
+node_heartbeat_timeout_secs = 30
+max_concurrent_tasks = 4
+token_master_key = ""                    # 节点令牌的落库加密密钥（十六进制）
 ```
 
 > `[cluster]` / `[session]` / `[onvif]` / `[rtsp_auth]` / `[signaling_server]` / `[jwt]` 六段为**必填**，
 > 缺任一段后端启动即报 `Failed to deserialize config: missing configuration field "..."`。
 >
 > 可选段：`[log]`（级别与目录，默认 `./logs`）、`[rtsp_server]`（TCP RTSP 信令，默认 `0.0.0.0:554`）、
-> `[recovery]`（流恢复退避策略）、`[media_servers.servers.protocol_ports]`（各协议端口，须与 ZLMediaKit
-> `config.ini` 保持一致）。
+> `[recovery]`（流恢复退避策略）、`[drone]`（移动眼控制面地址）、`[vision]`（视觉分析开关与令牌）、
+> `[media_servers.servers.protocol_ports]`（各协议端口，须与 ZLMediaKit `config.ini` 保持一致）。
 
 ### 数据库初始化
 
@@ -580,6 +642,8 @@ psql -U postgres -d rustcam -f sql/migrate_role_inheritance.sql
 > - 移动眼相关表（`drone_device`、`drone_geofence`、`drone_control_audit` 等）由 `rustcam-drone-service`
 >   启动时自动执行 `crates/rustcam-drone-service/migrations.sql` 创建，无需手工建表。
 > - 遥测时序数据写入 TimescaleDB 超表 `drone_telemetry`（`migrations.sql` 自动执行 `CREATE EXTENSION timescaledb`）。
+> - 视频轮询方案表 `video_tour_schemes` 需执行 `sql/migrate_video_tour.sql`；视觉分析表 `vision_nodes` /
+>   `vision_analyses` 需执行 `sql/migrate_vision.sql`。
 
 ### 构建与运行
 
@@ -612,11 +676,17 @@ cargo run -p rustcam-drone-adapter
 视觉分析（可选，独立进程）：
 
 ```bash
-# 读取工作目录的视觉服务配置，向平台注册并接收任务转发
+# 读取工作目录的 vision.toml（可用 VISION_CONFIG 改路径），向平台注册并接收任务转发
 cargo run -p rustcam-vision-server
 ```
 
 > 未配置模型时使用画面质量指标分析；配置模型后由默认引擎同时提供指标与目标识别。
+>
+> 节点侧默认监听 `0.0.0.0:50061`，向平台注册地址为 `http://127.0.0.1:8081/api/v1/vision/nodes`，
+> 上报地址为 `http://127.0.0.1:8081/api/v1/vision/ingest`。平台侧需在 `config.toml` 的 `[vision]` 中
+> `enabled = true` 并配置与节点一致的 `ingest_token`，否则写入接口一律返回 401。
+> 关键环境变量：`VISION_CONFIG`、`VISION_LISTEN_ADDR`、`VISION_NODE_ID`、`VISION_TOKEN`、
+> `VISION_REGISTER_URL`、`VISION_REPORT_URL`、`VISION_DEFAULT_ENGINE`。
 
 ### TLS/HTTPS 部署
 
@@ -712,7 +782,11 @@ Redis 写 `redis://redis:6379`。
 - [x] 真实 MAVLink 飞控接入（PX4 / ArduPilot，遥测 + 指令 + ACK）
 - [x] 移动眼前端视图 (2D 地图 + 3D 姿态)
 - [x] 控制权仲裁、指令状态机、围栏风控
+- [x] 移动眼链路身份与接入适配器管理 (adapter_id / MAVLink 2 签名)
+- [x] 飞控一致性测试（模拟器与真机跑同一套用例并做基线对比）
 - [x] 视觉分析（节点注册与转发、画面指标与目标识别）
+- [x] 视频轮询（后端轮巡方案 API + 桌面端插件）
+- [x] 登录会话管理（会话落库、注销、吊销、超级用户会话视图）
 
 ## 贡献指南
 

@@ -56,7 +56,7 @@ async fn require_permission(
             return Ok(());
         }
     }
-    Err(AppError::Auth(format!(
+    Err(AppError::Forbidden(format!(
         "Permission denied: {}:{}",
         obj, act
     )))

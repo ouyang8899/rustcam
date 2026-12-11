@@ -7,7 +7,7 @@
     "textColor": "#0d2b45",
     "edgeLabelBackground": "#ffffff"
   },
-  "flowchart": { "curve": "basis", "nodeSpacing": 26, "rankSpacing": 48, "padding": 14, "htmlLabels": true, "wrappingWidth": 900, "useMaxWidth": false, "titleTopMargin": 42, "subGraphTitleMargin": { "top": 20, "bottom": 34 } }
+  "flowchart": { "curve": "basis", "nodeSpacing": 26, "rankSpacing": 48, "padding": 14, "htmlLabels": true, "wrappingWidth": 560, "useMaxWidth": false, "titleTopMargin": 42, "subGraphTitleMargin": { "top": 20, "bottom": 34 } }
 }}%%
 
 %% RustCam-Media 系统架构图
@@ -19,24 +19,40 @@ flowchart TB
 
   subgraph CLIENTS["客户端"]
     direction LR
-    WEB["<b>Vue 3 Web 控制台</b><br/>Vite · Element Plus · Pinia · flv.js / hls.js<br/>MapLibre GL JS · ECharts<br/>→ HTTP /api/v1 · WebSocket"]
-    DESK["<b>Qt5 / C++ 桌面客户端</b><br/>CMake · libcurl · FFmpeg + bridge_player<br/>CEF 地图插件 · 插件化架构<br/>→ HTTP /api/v1"]
+    WEB["<b>Vue 3 Web 控制台</b><br/>Vite · Element Plus · Pinia<br/>flv.js / hls.js · MapLibre GL JS<br/>Cesium 3D · ECharts<br/>→ HTTP /api/v1 · WebSocket"]
+    DESK["<b>Qt5 / C++ 桌面客户端</b><br/>CMake · libcurl · FFmpeg + bridge_player<br/>插件化：实时视频 / 录像回放 / 电子地图<br/>告警 / 视频轮询<br/>CEF 地图 · rustcam-browser 子进程<br/>→ HTTP /api/v1"]
   end
 
   subgraph BACKEND["RustCam 后端"]
     direction TB
-    L1["<b>API 层</b> · src/api · Rust / Axum + Tokio<br/>HTTP 路由 routes.rs（102 受保护 + 14 公开）<br/>JWT + Casbin 认证中间件 · WebSocket 事件推送 · 语音对讲 WS"]
-    L2["<b>应用服务层</b> · src/application + src/domain<br/>设备 / 通道 / 分组 / 行政区划 · 流 / 会话 / 故障自恢复<br/>录像 / 策略 / 定时调度 · 媒体服务器 / Hook / 事件广播"]
-    L3["<b>协议适配层</b> · src/protocol — SignalAdapter<br/>GB28181（SIP 注册 / INVITE / 云台 / 对讲） · ONVIF（WS-Discovery / SOAP / PTZ）<br/>RTSP 拉流 / 服务端 · WebSocket"]
-    L4["<b>传输与媒体数据面</b> · src/transport + src/media<br/>SIP 信令 TCP :5060 / UDP :5061 · RTP 服务 :15000-15100<br/>MediaNode 中间件链（G711 ⇄ PCM · rubato 重采样 · 20ms 定速）<br/>语音对讲：浏览器 PCM ⇄ WebSocket ⇄ G711 ⇄ GB28181 广播 / ONVIF Backchannel"]
-    L5["<b>媒体服务器适配</b> · src/adapter/media_server<br/>MediaServerAdapter 抽象 · ClusterManager 负载策略<br/>ZLMediaKit / SRS / XIU"]
+    L1["<b>API 层</b> · src/api · Rust / Axum + Tokio<br/>HTTP 路由 routes.rs（175 受保护 + 21 公开）<br/>JWT + Casbin 认证中间件<br/>WebSocket 事件推送 · 语音对讲 WS"]
+    L2["<b>应用服务层</b> · src/application + src/domain<br/>设备 / 通道 / 分组 / 行政区划<br/>流 / 会话 / 故障自恢复<br/>录像 / 策略 / 定时调度 · 视频轮巡<br/>媒体服务器 / Hook / 事件广播"]
+    L3["<b>协议适配层</b> · src/protocol<br/>SignalAdapter 统一抽象<br/>GB28181：SIP 注册 / INVITE / 云台 / 对讲<br/>ONVIF：WS-Discovery / SOAP / PTZ<br/>RTSP 拉流 / 服务端 · WebSocket"]
+    L4["<b>传输与媒体数据面</b> · src/transport + src/media<br/>SIP 信令 TCP :5060 / UDP :5061<br/>RTP 服务 :15000-15100<br/>MediaNode 中间件链<br/>G711 ⇄ PCM · rubato 重采样 · 20ms 定速<br/>语音对讲：浏览器 PCM ⇄ WebSocket<br/>⇄ G711 ⇄ GB28181 广播 / ONVIF Backchannel"]
+    L5["<b>媒体服务器适配</b> · src/adapter/media_server<br/>MediaServerAdapter 抽象<br/>ClusterManager 负载策略<br/>ZLMediaKit / SRS / XIU"]
     L1 --> L2 --> L3 --> L4 --> L5
+  end
+
+  subgraph MOBILE["移动眼控制面"]
+    direction TB
+    DS["<b>rustcam-drone-service</b> · 独立控制面进程<br/>gRPC :50051 · metrics :50052<br/>设备注册 · 遥测影子 · 指令状态机<br/>控制权仲裁（Redis Lua 租约）<br/>围栏风控 · 事件广播 · 审计留痕"]
+    DA["<b>rustcam-drone-adapter</b> · 机载适配进程<br/>MAVLink 收发 · 飞控适配（PX4 / ArduPilot）<br/>链路身份与签名密钥<br/>指令回执 · 遥测上行"]
+    DSIM["<b>rustcam-drone-sim</b> · MAVLink 机体模拟器<br/>无飞控时的端到端测试载体"]
+    CONF["<b>rustcam-drone-conformance</b> · 一致性测试<br/>同一用例集跑模拟器与真机<br/>基线对比"]
+    DS <-->|"gRPC 双向流 · 注册 / 心跳 / 遥测"| DA
+    DSIM -->|"MAVLink 模拟链路"| DA
+    CONF -->|"用例执行与断言"| DS
+  end
+
+  subgraph VISION["视觉分析节点"]
+    direction TB
+    VS["<b>rustcam-vision-server</b> · 独立分析进程<br/>HTTP :50061 · X-Vision-Token<br/>取帧源：OpenCV / 合成<br/>引擎：ort / opencv_onnx / noop<br/>画面质量指标与目标识别 · 规则告警"]
   end
 
   subgraph OUT["基础设施与外部系统"]
     direction LR
-    INFRA["<b>基础设施</b><br/>PostgreSQL + PostGIS · Redis"]
-    EXTSYS["<b>外部系统</b><br/>监控设备 · 流媒体服务器 · GeoServer"]
+    INFRA["<b>基础设施</b><br/>PostgreSQL + PostGIS<br/>Redis（缓存与租约）<br/>TimescaleDB（drone_telemetry 超表）"]
+    EXTSYS["<b>外部系统</b><br/>监控设备 · 流媒体服务器 · GeoServer<br/>飞控（PX4 / ArduPilot）"]
   end
 
   WEB --> L1
@@ -44,11 +60,17 @@ flowchart TB
   L2 -->|"持久化 · 缓存"| INFRA
   L3 -->|"设备接入 · SIP / RTP 回传"| EXTSYS
   L5 -->|"拉流 / 转推 / Hook"| EXTSYS
+  L1 -->|"REST 网关 · 事件流<br/>/api/v1/drone/* · /ws/drone/*"| DS
+  DS -->|"遥测归档 · 档案落库"| INFRA
+  DA <-->|"MAVLink"| EXTSYS
+  L1 -->|"节点注册 · 心跳 · 任务转发<br/>/api/v1/vision/*"| VS
 
   classDef client fill:#e3f0ff,stroke:#3f8fd0,stroke-width:1.6px,color:#0d2b45;
   classDef layer fill:#eaf5ec,stroke:#4f9d69,stroke-width:1.6px,color:#0d2b45;
   classDef layer2 fill:#eaf2fb,stroke:#4f8ac0,stroke-width:1.6px,color:#0d2b45;
   classDef layer3 fill:#fdf6ec,stroke:#c98a3c,stroke-width:1.6px,color:#0d2b45;
+  classDef drone fill:#e6f6f3,stroke:#3f9d8a,stroke-width:1.6px,color:#0d2b45;
+  classDef vision fill:#f1ecfa,stroke:#8b7bb8,stroke-width:1.6px,color:#0d2b45;
   classDef infra fill:#fdf3e3,stroke:#d99b2b,stroke-width:1.6px,color:#0d2b45;
   classDef external fill:#f3f0f9,stroke:#8b7bb8,stroke-width:1.6px,color:#0d2b45;
 
@@ -56,9 +78,13 @@ flowchart TB
   class L1,L2,L3 layer;
   class L4 layer3;
   class L5 layer2;
+  class DS,DA,DSIM,CONF drone;
+  class VS vision;
   class INFRA infra;
   class EXTSYS external;
 
   style CLIENTS fill:#f2f8ff,stroke:#a9c9e8,stroke-width:1.5px
   style BACKEND fill:#f3faf5,stroke:#a9d3b6,stroke-width:1.5px
+  style MOBILE fill:#eefaf7,stroke:#a3d8cd,stroke-width:1.5px
+  style VISION fill:#f6f3fc,stroke:#c4b8dd,stroke-width:1.5px
   style OUT fill:#fbf8fd,stroke:#c4b8dd,stroke-width:1.5px

@@ -137,10 +137,6 @@ fn ok<T: Serialize>(data: T) -> Json<ApiResponse<T>> {
     Json(ApiResponse::success(data))
 }
 
-fn fail<T: Serialize>(code: u16, message: &str) -> Json<ApiResponse<T>> {
-    Json(ApiResponse::error(code, message))
-}
-
 async fn ping(Extension(api): Extension<Arc<dyn DroneApi>>) -> ApiResult<serde_json::Value> {
     match api.ping().await {
         Ok(()) => Ok(ok(serde_json::json!({ "status": "ok" }))),
@@ -356,7 +352,7 @@ async fn get_telemetry(
     match api.get_drone(&drone_tag).await {
         Ok(drone) => match drone.last_telemetry {
             Some(t) => Ok(ok(serde_json::to_value(t).unwrap_or_default())),
-            None => Ok(fail(404, &format!("no telemetry for {drone_tag}"))),
+            None => Err(AppError::NotFound(format!("no telemetry for {drone_tag}"))),
         },
         Err(e) => Err(e.into()),
     }
