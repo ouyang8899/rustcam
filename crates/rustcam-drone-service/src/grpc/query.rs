@@ -254,7 +254,10 @@ mod tests {
             .insert("drone-001".into(), "a-1".into());
         state.devices.insert(
             "drone-001".into(),
-            crate::state::DeviceEntry::new("drone-001", "mavlink", "a-1", 1),
+            crate::state::DeviceEntry {
+                online: true,
+                ..crate::state::DeviceEntry::new("drone-001", "mavlink", "a-1", 1)
+            },
         );
         state
     }

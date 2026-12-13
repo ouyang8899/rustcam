@@ -117,21 +117,13 @@ impl Registry {
                     entry.last_seen_ms = now;
                 }
                 None => {
-                    let mut entry =
-                        DeviceEntry::new(drone_tag, &reg.protocol, &reg.adapter_id, now);
-                    entry.online = false;
+                    let entry = DeviceEntry::new(drone_tag, &reg.protocol, &reg.adapter_id, now);
                     self.state.devices.insert(drone_tag.clone(), entry);
                 }
             }
 
-            presence::set_device_link_state(
-                &self.state,
-                drone_tag,
-                true,
-                &format!("adapter `{}` connected", reg.adapter_id),
-            )
-            .await;
-
+            // 不在这里置在线：adapter 注册只建立分配关系，
+            // 在线状态只由该机自身的信号（fc_online 事件或遥测）决定。
             if let Some(redis) = &self.redis {
                 let key = keys::adapter_device_key(drone_tag);
                 match redis.set_nx_ex(&key, &reg.adapter_id, 30).await {
@@ -627,10 +619,26 @@ mod tests {
         assert_eq!(r.devices_of("a-1").len(), 2);
         assert!(ack.heartbeat_interval_sec > 0);
         let device = r.state.devices.get("drone-001").unwrap();
-        assert!(device.online);
+        assert!(!device.online, "adapter 注册只是分配关系，不代表该机在线");
         assert_eq!(device.adapter_id, "a-1");
         assert_eq!(ack.assignments.len(), 2);
         assert_eq!(ack.assignments[0].drone_tag, "drone-001");
+    }
+
+    /// adapter 注册只是"把机分配给 adapter"，不代表该机在线：
+    /// 只有该机自身的在线事件（fc_online 或遥测）才能置在线。
+    #[tokio::test]
+    async fn adapter_registration_does_not_mark_devices_online() {
+        let r = registry();
+        let (tx, _rx) = channel();
+        let rows = vec![link_row("drone-001", "a-1")];
+        let ack = r.register_with_rows(&register_msg("a-1"), tx, rows).await;
+        assert!(ack.accepted);
+        assert_eq!(ack.assigned_drone_tags, vec!["drone-001".to_string()]);
+        assert!(
+            !r.state.devices.get("drone-001").unwrap().online,
+            "adapter 的 online 事件不能标识该 drone tag 在线"
+        );
     }
 
     #[tokio::test]

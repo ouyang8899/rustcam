@@ -106,9 +106,14 @@ async fn dispatch(registry: &Registry, state: &DroneState, adapter_id: &str, msg
     match msg.payload {
         Some(adapter_message::Payload::Telemetry(telemetry)) => {
             let core = shadow::from_proto(&telemetry);
+            let drone_tag = telemetry.drone_tag.clone();
             let result = shadow::ingest(state, core);
             if !result.accepted() {
-                tracing::debug!(?result, device = %telemetry.drone_tag, "telemetry not applied");
+                tracing::debug!(?result, device = %drone_tag, "telemetry not applied");
+            } else {
+                // 遥测来自该机自身：收到即视为它在线（与 fc_online 同一条通路）。
+                presence::set_device_link_state(state, &drone_tag, true, "telemetry received")
+                    .await;
             }
         }
         Some(adapter_message::Payload::CommandReply(reply)) => {
@@ -132,18 +137,8 @@ async fn dispatch(registry: &Registry, state: &DroneState, adapter_id: &str, msg
                 adapter_state = %heartbeat.adapter_state,
                 "[AdapterLink] heartbeat"
             );
-            // adapter 心跳携带飞控链路状态，用它兜住“遥测未断但飞控已掉”的情况。
-            let online = heartbeat.adapter_state != "fc_offline";
-            let devices: Vec<String> = state
-                .device_to_adapter
-                .iter()
-                .filter(|e| e.value() == adapter_id)
-                .map(|e| e.key().clone())
-                .collect();
-            for drone_tag in devices {
-                presence::set_device_link_state(state, &drone_tag, online, "adapter heartbeat")
-                    .await;
-            }
+            // 心跳只反映 adapter 自身的存活，不能改写它名下各机的在线状态：
+            // 各机的在线由该机自身的信号（fc_online / 遥测 / fc_offline）决定。
         }
         Some(adapter_message::Payload::Event(event)) => {
             handle_device_event(state, event).await;
@@ -271,7 +266,7 @@ mod tests {
     use rustcam_drone_proto::common as proto;
     use rustcam_drone_proto::link::adapter_link_client::AdapterLinkClient;
     use rustcam_drone_proto::link::adapter_link_server::AdapterLinkServer;
-    use rustcam_drone_proto::link::{AdapterMessage, Register};
+    use rustcam_drone_proto::link::{AdapterMessage, Heartbeat, Register};
     use tokio_stream::wrappers::TcpListenerStream;
     use tonic::transport::Server;
 
@@ -500,6 +495,117 @@ mod tests {
             Some(old_generation),
             "旧会话必须被判定为过期"
         );
+    }
+
+    /// adapter 心跳是 adapter 自身的存活信号：不能改写它名下各机的在线状态。
+    #[tokio::test]
+    async fn adapter_heartbeat_does_not_mark_devices_online() {
+        let state = DroneState::new(DroneConfig::default());
+        state
+            .device_to_adapter
+            .insert("drone-001".into(), "a-1".into());
+        state.devices.insert(
+            "drone-001".into(),
+            DeviceEntry::new("drone-001", "mavlink", "a-1", 1),
+        );
+        let registry = Registry::new(state.clone(), None);
+
+        dispatch(
+            &registry,
+            &state,
+            "a-1",
+            AdapterMessage {
+                payload: Some(adapter_message::Payload::Heartbeat(Heartbeat {
+                    ts_ms: 1,
+                    device_count: 1,
+                    inflight_commands: 0,
+                    adapter_state: "ok".into(),
+                })),
+            },
+        )
+        .await;
+
+        assert!(
+            !state.devices.get("drone-001").unwrap().online,
+            "adapter 的 online 事件不能标识该 drone tag 在线"
+        );
+    }
+
+    /// 无人机自身的在线事件（fc_online）才能把该机标为在线。
+    #[tokio::test]
+    async fn fc_online_event_marks_device_online() {
+        let state = DroneState::new(DroneConfig::default());
+        state.devices.insert(
+            "drone-001".into(),
+            DeviceEntry::new("drone-001", "mavlink", "a-1", 1),
+        );
+
+        handle_device_event(
+            &state,
+            proto::DeviceEvent {
+                drone_tag: "drone-001".into(),
+                r#type: "fc_online".into(),
+                detail: "px4 AUTO.LOITER armed=false".into(),
+                ts_ms: 1,
+            },
+        )
+        .await;
+
+        assert!(
+            state.devices.get("drone-001").unwrap().online,
+            "该机自身的在线事件必须标识它在线"
+        );
+    }
+
+    /// 遥测来自无人机自身：收到即视为该机在线，并留下 device_online 记录。
+    #[tokio::test]
+    async fn telemetry_marks_device_online() {
+        let state = DroneState::new(DroneConfig::default());
+        let registry = Registry::new(state.clone(), None);
+        let mut events = state.event_tx.subscribe();
+
+        dispatch(
+            &registry,
+            &state,
+            "a-1",
+            AdapterMessage {
+                payload: Some(adapter_message::Payload::Telemetry(proto::Telemetry {
+                    drone_tag: "drone-001".into(),
+                    ts_ms: 1_000,
+                    lat: 31.2304,
+                    lon: 121.4737,
+                    battery_pct: 88.0,
+                    autopilot: "px4".into(),
+                    armed: false,
+                    mode: "AUTO.LOITER".into(),
+                    seq: 1,
+                    ..Default::default()
+                })),
+            },
+        )
+        .await;
+
+        assert!(
+            state.devices.get("drone-001").unwrap().online,
+            "遥测到达即视为该机在线"
+        );
+
+        let alerted = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                match events.recv().await {
+                    Ok(rustcam_drone_core::event::DroneEvent::Alert { rule, .. })
+                        if rule == "device_online" =>
+                    {
+                        break true;
+                    }
+                    Ok(_) => continue,
+                    Err(_) => break false,
+                }
+            }
+        })
+        .await
+        .expect("应产生 device_online 告警");
+        assert!(alerted, "上线状态变化必须留痕");
     }
 
     /// 重配失败事件要变成平台告警。

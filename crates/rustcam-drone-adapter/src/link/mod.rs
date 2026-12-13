@@ -965,6 +965,10 @@ fn spawn_heartbeat_forwarder(
                     },
                 })),
             };
+               tracing::info!(
+                online = online,
+                "[Adapter] heartbeat with drone-service"
+            );
             if tx.send(msg).await.is_err() {
                 break;
             }

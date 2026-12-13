@@ -51,12 +51,16 @@ pub struct DeviceEntry {
 }
 
 impl DeviceEntry {
+    /// 新建设备条目。
+    ///
+    /// 初始为离线：在该机自身的信号（飞控事件或遥测）到达之前，
+    /// 没有任何证据说明它在线。
     pub fn new(drone_tag: &str, protocol: &str, adapter_id: &str, now_ms: i64) -> DeviceEntry {
         DeviceEntry {
             drone_tag: drone_tag.to_string(),
             protocol: protocol.to_string(),
             adapter_id: adapter_id.to_string(),
-            online: true,
+            online: false,
             last_seen_ms: now_ms,
             last_telemetry: None,
             last_seq: 0,
@@ -829,6 +833,8 @@ mod tests {
             "drone-001".into(),
             DeviceEntry::new("drone-001", "mavlink", "a-1", 1),
         );
+        assert_eq!(state.online_device_count(), 0);
+        assert!(state.mark_device_online("drone-001", 1));
         assert_eq!(state.online_device_count(), 1);
         assert!(state.mark_device_offline("drone-001"));
         assert!(!state.mark_device_offline("drone-001"));
@@ -836,6 +842,13 @@ mod tests {
         assert!(state.mark_device_online("drone-001", 2));
         assert!(!state.mark_device_online("drone-001", 3));
         assert_eq!(state.online_device_count(), 1);
+    }
+
+    /// 新建设备条目在自身信号到达前必须是离线。
+    #[test]
+    fn new_device_entry_starts_offline() {
+        let entry = DeviceEntry::new("drone-001", "mavlink", "a-1", 1);
+        assert!(!entry.online, "设备在自身信号到达前是离线的，不能默认在线");
     }
 
     #[test]

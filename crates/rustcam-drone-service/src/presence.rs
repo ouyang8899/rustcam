@@ -1,4 +1,8 @@
-//! 设备在线状态：由 adapter 心跳 / 飞控事件驱动，并负责半开连接的超时回收。
+//! 设备在线状态：由该机自身的信号（飞控事件 / 遥测）驱动，
+//! 并负责 adapter 掉线时的设备回收。
+//!
+//! adapter 的事件（注册、心跳）只说明 adapter 自身在不在，**不能**用来标识
+//! 它名下某台机在线——只有该机自己的信号能改写它的在线状态。
 
 use rustcam_drone_core::event::DroneEvent;
 
@@ -138,7 +142,10 @@ mod tests {
             .insert("drone-001".into(), "a-1".into());
         state.devices.insert(
             "drone-001".into(),
-            DeviceEntry::new("drone-001", "mavlink", "a-1", 1),
+            DeviceEntry {
+                online: true,
+                ..DeviceEntry::new("drone-001", "mavlink", "a-1", 1)
+            },
         );
         state
     }

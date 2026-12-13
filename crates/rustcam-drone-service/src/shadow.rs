@@ -1,7 +1,8 @@
 //! 设备影子：接收 adapter 上报的遥测，做去重/乱序过滤后写入内存并广播。
 //!
 //! 去重键是 adapter 自增的 `seq`（同一帧重发会被丢弃），乱序则按 `ts_ms` 回退
-//! 阈值判断；`online` 由注册与遥测共同维护，落库不在本层（后续 archive worker）。
+//! 阈值判断；在线状态由 `presence` 统一维护（只有该机自身的信号能改写它），
+//! 落库不在本层（后续 archive worker）。
 
 use rustcam_drone_core::event::DroneEvent;
 use rustcam_drone_core::metrics::names;
@@ -45,7 +46,6 @@ pub fn ingest(state: &DroneState, telemetry: Telemetry) -> Ingest {
             state.metrics_inc(names::TELEMETRY_STALE_TOTAL);
             return Ingest::Stale;
         }
-        entry.online = true;
         entry.last_seen_ms = ts;
         entry.last_seq = telemetry.seq;
         entry.last_ts_ms = ts;
@@ -220,7 +220,8 @@ mod tests {
         let mut rx = state.event_tx.subscribe();
         assert_eq!(ingest(&state, telemetry(1, 1_000)), Ingest::Accepted);
         let entry = state.devices.get("drone-001").unwrap();
-        assert!(entry.online);
+        // 在线状态由 presence 统一维护：影子层只存数据，不改写它。
+        assert!(!entry.online);
         assert_eq!(entry.last_seq, 1);
         assert_eq!(entry.adapter_id, "a-1");
         assert_eq!(entry.protocol, "mavlink");
