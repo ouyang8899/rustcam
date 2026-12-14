@@ -295,6 +295,23 @@ async fn submit_inner(
     }
 
     if cmd.r#type == "goto" {
+        // A manual goto inside an active route mission would be overwritten by the
+        // route's next waypoint. Route-internal commands are told apart by the
+        // `{route_id}-` cmd_id prefix set in `admin::build_goto`.
+        let active_route = state
+            .active_missions
+            .get(&cmd.drone_tag)
+            .map(|mission| mission.route_id.clone());
+        if let Some(route_id) = active_route {
+            if !cmd.cmd_id.starts_with(&format!("{route_id}-")) {
+                let e = format!(
+                    "无人机 `{}` 正在执行航线 `{route_id}`，请先返航或等待任务完成后再定点飞行",
+                    cmd.drone_tag
+                );
+                audit_command(state, &cmd, "rejected", &e).await;
+                return reply(&cmd, status::REJECTED, 409, e);
+            }
+        }
         // 围栏预检不可绕过：坐标缺失或非法一律拒绝（§6.8 步骤 5、§12.3）。
         let lat = optional_f64(&cmd, "lat").unwrap_or_default();
         let lon = optional_f64(&cmd, "lon").unwrap_or_default();
@@ -943,6 +960,39 @@ mod tests {
         assert_eq!(reply.status, status::REJECTED);
         assert_eq!(reply.code, 403);
         assert!(reply.message.contains("禁飞区"));
+    }
+
+    #[tokio::test]
+    async fn manual_goto_is_rejected_while_a_route_mission_is_running() {
+        let (state, _rx) = state_with_control(true, true);
+        crate::control::acquire(&state, "drone-001", "flight", "alice", 10, 60, true)
+            .await
+            .unwrap();
+        state.active_missions.insert(
+            "drone-001".into(),
+            crate::state::ActiveMission {
+                route_id: "route-9".into(),
+                waypoints: vec![(31.23, 121.47, 30.0)],
+                end_ms: now_ms() + 60_000,
+            },
+        );
+
+        let mut manual = command("goto");
+        manual.params.insert("lat".into(), "31.23".into());
+        manual.params.insert("lon".into(), "121.47".into());
+        manual.params.insert("alt".into(), "30".into());
+        let denied = submit(&state, manual).await;
+        assert_eq!(denied.status, status::REJECTED);
+        assert_eq!(denied.code, 409);
+        assert!(denied.message.contains("正在执行航线"), "{}", denied.message);
+
+        let mut internal = command("goto");
+        internal.cmd_id = "route-9-6f1d".into();
+        internal.params.insert("lat".into(), "31.23".into());
+        internal.params.insert("lon".into(), "121.47".into());
+        internal.params.insert("alt".into(), "30".into());
+        let allowed = submit(&state, internal).await;
+        assert_eq!(allowed.status, status::SENT, "{}", allowed.message);
     }
 
     // ---------- 规则 §6.8 步骤 3 / §12.3：参数范围校验 ----------

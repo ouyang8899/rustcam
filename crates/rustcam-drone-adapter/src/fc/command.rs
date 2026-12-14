@@ -18,10 +18,7 @@ use rustcam_drone_core::command::status;
 use rustcam_drone_fc::components::{ ComponentRole, ComponentTargets };
 use rustcam_drone_proto::common as proto;
 
-use super::autopilot::{
-    ardupilot_guided_mode, px4_custom_mode, AutopilotKind, PX4_MAIN_MODE_AUTO,
-    PX4_SUB_MODE_AUTO_TAKEOFF, PX4_SUB_MODE_AUTO_VTOL_TAKEOFF,
-};
+use super::autopilot::{ ardupilot_guided_mode, AutopilotKind };
 use rustcam_drone_fc::profile::{ vehicle_class, VehicleClass };
 
 const DEFAULT_TAKEOFF_ALT_M: f64 = 10.0;
@@ -236,11 +233,17 @@ pub fn plan(
     }
 }
 
-/// Takeoff plan: arm, switch mode, then let the autopilot climb.
+/// Takeoff plan: arm, then let the autopilot climb.
 ///
-/// The airframe decides how the vehicle leaves the ground: a multirotor
-/// climbs straight up, a fixed wing rolls into the air, and a VTOL climbs
-/// vertically, transitions to fixed wing and loiters at the home point.
+/// PX4's `NAV_TAKEOFF` is itself the mode request: `Commander` switches to
+/// `AUTO.TAKEOFF` on that command and `Navigator` stores its param7 in the
+/// takeoff triplet that `Takeoff::on_activate` reads. Sending `SET_MODE` first
+/// enters the mode with an empty triplet, so PX4 falls back to its default 10 m
+/// and ignores the requested altitude.
+///
+/// The airframe decides how the vehicle leaves the ground: a multirotor and a
+/// VTOL climb straight up, a fixed wing rolls into the air. Every type ends up
+/// holding the requested altitude.
 fn plan_takeoff(
     autopilot: AutopilotKind,
     vehicle_type: MavType,
@@ -266,50 +269,9 @@ fn plan_takeoff(
             });
 
             match vehicle_class(vehicle_type) {
-                VehicleClass::Vtol => {
-                    // A VTOL needs its own mode and command: climb vertically,
-                    // transition to fixed wing, then loiter at the home point.
-                    steps.push(Step {
-                        message: px4_set_mode(
-                            target_system,
-                            px4_custom_mode(
-                                PX4_MAIN_MODE_AUTO,
-                                PX4_SUB_MODE_AUTO_VTOL_TAKEOFF,
-                            ),
-                        ),
-                        wait_ack: None,
-                        label: "px4_mode_auto_vtol_takeoff",
-                    });
-                    steps.push(Step {
-                        message: command_long(
-                            target_system,
-                            target_component,
-                            MavCmd::MAV_CMD_NAV_VTOL_TAKEOFF,
-                            [
-                                alt as f32,      // param1: loiter height above takeoff altitude
-                                0.0,             // param2: transition direction (0 = towards the loiter point)
-                                0.0,             // param3
-                                f32::NAN,        // param4: yaw (NaN = keep current heading)
-                                home.lat as f32, // param5: loiter latitude
-                                home.lon as f32, // param6: loiter longitude
-                                home.amsl(alt) as f32, // param7: transition altitude (AMSL)
-                            ],
-                        ),
-                        wait_ack: Some(MavCmd::MAV_CMD_NAV_VTOL_TAKEOFF as u32 as u16),
-                        label: "nav_vtol_takeoff",
-                    });
-                }
                 VehicleClass::Plane => {
                     // A fixed wing rolls towards the loiter point, so it needs
                     // a real position instead of "stay where you are".
-                    steps.push(Step {
-                        message: px4_set_mode(
-                            target_system,
-                            px4_custom_mode(PX4_MAIN_MODE_AUTO, PX4_SUB_MODE_AUTO_TAKEOFF),
-                        ),
-                        wait_ack: None,
-                        label: "px4_mode_auto_takeoff",
-                    });
                     steps.push(Step {
                         message: command_long(
                             target_system,
@@ -329,15 +291,12 @@ fn plan_takeoff(
                         label: "nav_takeoff",
                     });
                 }
+                // A VTOL on the ground and a multirotor share one plan: PX4's
+                // takeoff is a vertical climb for anything that is not a fixed
+                // wing, so `MAV_CMD_NAV_VTOL_TAKEOFF` (which transitions to
+                // fixed wing) is not used: the vehicle climbs to the requested
+                // altitude and holds its current position there.
                 _ => {
-                    steps.push(Step {
-                        message: px4_set_mode(
-                            target_system,
-                            px4_custom_mode(PX4_MAIN_MODE_AUTO, PX4_SUB_MODE_AUTO_TAKEOFF),
-                        ),
-                        wait_ack: None,
-                        label: "px4_mode_auto_takeoff",
-                    });
                     steps.push(Step {
                         message: command_long(
                             target_system,
@@ -641,24 +600,6 @@ fn set_mode(target_system: u8, target_component: u8, custom_mode: u32) -> MavMes
     )
 }
 
-/// PX4 模式切换。
-///
-/// PX4 用自己的 `px4_custom_mode` 联合体解码 `MAVLINK_SET_MODE`：主模式在
-/// bit 16..23，子模式在 bit 24..31。`MAV_CMD_DO_SET_MODE` 在 PX4 上不可用：
-/// PX4 把 COMMAND_LONG 的参数原样转成内部指令，`param2` 被当作**主模式字节**、
-/// `param3` 被当作**子模式字节**读取，打包后的 custom_mode 落到主模式 0 上，
-/// 飞控会以 "Unsupported main mode" 拒绝切换。
-#[allow(deprecated)] // SET_MODE 已被 MAVLink 规范废弃，但 PX4 只正确解码这一条
-fn px4_set_mode(target_system: u8, custom_mode: u32) -> MavMessage {
-    use ::mavlink::dialects::ardupilotmega::SET_MODE_DATA;
-
-    MavMessage::SET_MODE(SET_MODE_DATA {
-        target_system,
-        base_mode: MavModeFlag::MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
-        custom_mode,
-    })
-}
-
 /// 解锁；PARAM2 保持 0 表示走正常的解锁前检查。
 fn arm(target_system: u8, target_component: u8) -> MavMessage {
     command_long(
@@ -933,16 +874,8 @@ mod tests {
         Home { alt, ..home() }
     }
 
-    /// PX4 模式切换用的 SET_MODE 消息。
-    fn set_mode_of(msg: &MavMessage) -> u32 {
-        match msg {
-            MavMessage::SET_MODE(m) => m.custom_mode,
-            other => panic!("expected SET_MODE, got {other:?}"),
-        }
-    }
-
     #[test]
-    fn px4_takeoff_arms_switches_mode_then_climbs() {
+    fn px4_takeoff_arms_then_climbs() {
         let plan = plan(
             AutopilotKind::Px4,
             MavType::MAV_TYPE_QUADROTOR,
@@ -954,7 +887,7 @@ mod tests {
         )
         .unwrap();
         assert!(plan.expects_ack);
-        assert_eq!(plan.steps.len(), 3);
+        assert_eq!(plan.steps.len(), 2);
 
         let arm = command_long_of(&plan.steps[0].message);
         assert_eq!(arm.command, MavCmd::MAV_CMD_COMPONENT_ARM_DISARM);
@@ -964,24 +897,19 @@ mod tests {
             Some(MavCmd::MAV_CMD_COMPONENT_ARM_DISARM as u32 as u16)
         );
 
-        assert_eq!(
-            set_mode_of(&plan.steps[1].message),
-            px4_custom_mode(PX4_MAIN_MODE_AUTO, PX4_SUB_MODE_AUTO_TAKEOFF)
-        );
-
-        let takeoff = command_long_of(&plan.steps[2].message);
+        let takeoff = command_long_of(&plan.steps[1].message);
         assert_eq!(takeoff.command, MavCmd::MAV_CMD_NAV_TAKEOFF);
         assert!((takeoff.param7 - 15.0).abs() < 1e-6);
         assert_eq!(
-            plan.steps[2].wait_ack,
+            plan.steps[1].wait_ack,
             Some(MavCmd::MAV_CMD_NAV_TAKEOFF as u32 as u16)
         );
     }
 
-    /// PX4 把 DO_SET_MODE 的 param2 当主模式字节读，打包的 custom_mode 会被
-    /// 拒成 "Unsupported main mode"；模式切换必须走 SET_MODE。
+    /// NAV_TAKEOFF 本身就切到 AUTO.TAKEOFF；先发模式切换会让 PX4 用默认
+    /// 10m 起飞高度（takeoff triplet 还是空的）。
     #[test]
-    fn px4_mode_switch_uses_set_mode() {
+    fn px4_takeoff_does_not_switch_mode_first() {
         let plan = plan(
             AutopilotKind::Px4,
             MavType::MAV_TYPE_QUADROTOR,
@@ -992,15 +920,13 @@ mod tests {
             &params(&[("alt", "15")]),
         )
         .unwrap();
-        assert!(matches!(plan.steps[1].message, MavMessage::SET_MODE(_)));
+        assert_eq!(plan.steps.len(), 2);
+        assert!(matches!(plan.steps[1].message, MavMessage::COMMAND_LONG(_)));
         for step in &plan.steps {
             if let MavMessage::COMMAND_LONG(c) = &step.message {
-                assert_ne!(
-                    c.command,
-                    MavCmd::MAV_CMD_DO_SET_MODE,
-                    "PX4 misreads DO_SET_MODE parameters"
-                );
+                assert_ne!(c.command, MavCmd::MAV_CMD_DO_SET_MODE);
             }
+            assert!(!matches!(step.message, MavMessage::SET_MODE(_)));
         }
     }
 
@@ -1017,7 +943,7 @@ mod tests {
             &params(&[("alt", "15")]),
         )
         .unwrap();
-        let takeoff = command_long_of(&plan.steps[2].message);
+        let takeoff = command_long_of(&plan.steps[1].message);
         assert!(takeoff.param5.is_nan());
         assert!(takeoff.param6.is_nan());
     }
@@ -1032,40 +958,38 @@ mod tests {
             &targets(),
             home(),
             "takeoff",
-            &params(&[("alt", "15")]),
+            &params(&[("alt", "25")]),
         )
         .unwrap();
-        let takeoff = command_long_of(&plan.steps[2].message);
+        let takeoff = command_long_of(&plan.steps[1].message);
         assert_eq!(takeoff.command, MavCmd::MAV_CMD_NAV_TAKEOFF);
         assert!((takeoff.param5 - 31.2304).abs() < 1e-3);
         assert!((takeoff.param6 - 121.4737).abs() < 1e-3);
     }
 
-    /// 垂起固定翼要用自己的模式与指令：垂直爬升后转换到固定翼。
+    /// 垂起固定翼和多旋翼一样：垂直爬升到设置高度并保持在原地，不做固定翼转换。
     #[test]
-    fn px4_vtol_takeoff_uses_the_vtol_command() {
+    fn px4_vtol_takeoff_climbs_and_holds_like_a_multirotor() {
         let plan = plan(
             AutopilotKind::Px4,
             MavType::MAV_TYPE_VTOL_TAILSITTER_DUOROTOR,
             1,
             &targets(),
-            home(),
+            home_at(100.0),
             "takeoff",
             &params(&[("alt", "30")]),
         )
         .unwrap();
-        assert_eq!(
-            set_mode_of(&plan.steps[1].message),
-            px4_custom_mode(PX4_MAIN_MODE_AUTO, PX4_SUB_MODE_AUTO_VTOL_TAKEOFF)
-        );
-        let takeoff = command_long_of(&plan.steps[2].message);
-        assert_eq!(takeoff.command, MavCmd::MAV_CMD_NAV_VTOL_TAKEOFF);
-        assert!((takeoff.param5 - 31.2304).abs() < 1e-3);
-        assert!((takeoff.param6 - 121.4737).abs() < 1e-3);
-        assert_eq!(
-            plan.steps[2].wait_ack,
-            Some(MavCmd::MAV_CMD_NAV_VTOL_TAKEOFF as u32 as u16)
-        );
+        assert_eq!(plan.steps.len(), 2);
+        let takeoff = command_long_of(&plan.steps[1].message);
+        assert_eq!(takeoff.command, MavCmd::MAV_CMD_NAV_TAKEOFF);
+        assert!(takeoff.param5.is_nan());
+        assert!(takeoff.param6.is_nan());
+        assert!((takeoff.param7 - 130.0).abs() < 1e-3);
+        assert!(!plan.steps.iter().any(|step| matches!(
+            step.message,
+            MavMessage::COMMAND_LONG(ref cmd) if cmd.command == MavCmd::MAV_CMD_NAV_VTOL_TAKEOFF
+        )));
     }
 
     /// PX4 的导航指令要 AMSL，产品侧给的是相对起飞点的高度。
@@ -1081,7 +1005,7 @@ mod tests {
             &params(&[("alt", "15")]),
         )
         .unwrap();
-        let takeoff = command_long_of(&plan.steps[2].message);
+        let takeoff = command_long_of(&plan.steps[1].message);
         assert!(
             (takeoff.param7 - 115.0).abs() < 1e-3,
             "相对高度 15m + home 100m 应换算为 AMSL 115m，实际 {}",
@@ -1429,7 +1353,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(command_long_of(&plan.steps[0].message).target_component, 42);
-        assert_eq!(command_long_of(&plan.steps[2].message).target_component, 42);
+        assert_eq!(command_long_of(&plan.steps[1].message).target_component, 42);
     }
 
     #[test]
@@ -1509,14 +1433,13 @@ mod tests {
         assert_eq!(reply.status, status::ACCEPTED, "{}", reply.message);
 
         let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 3);
+        assert_eq!(seen.len(), 2);
         assert_eq!(
             command_long_of(&seen[0]).command,
             MavCmd::MAV_CMD_COMPONENT_ARM_DISARM
         );
-        assert!(matches!(seen[1], MavMessage::SET_MODE(_)));
         assert_eq!(
-            command_long_of(&seen[2]).command,
+            command_long_of(&seen[1]).command,
             MavCmd::MAV_CMD_NAV_TAKEOFF
         );
     }

@@ -777,6 +777,8 @@ impl DroneClient {
                         if tx.send(Ok(dto)).await.is_err() {
                             return;
                         }
+                        // 成功转发后立刻继续收下一帧，绝不进入退避等待。
+                        continue;
                     }
                     Ok(None) => {
                         tracing::warn!("drone-service 事件流结束，退避后重连");

@@ -198,7 +198,7 @@
             type="primary"
             plain
             :disabled="!canCommand || !selectedRoute"
-            @click="executeSelectedRoute"
+            @click="executeSelectedRoute()"
           >
             {{ selectedRoute ? `执行航线：${selectedRoute.name}` : '执行航线（请先选择航线）' }}
           </el-button>
@@ -300,8 +300,7 @@ const control = computed(() =>
 )
 const liveRoute = computed(() => {
   const r = store.routes.find((x) => x.id === routeId.value)
-  if (!r) return []
-  if (r.drone_tag && r.drone_tag !== selectedId.value) return []
+  if (!r || !routeAppliesToSelected(r)) return []
   return r.waypoints || []
 })
 const routeOffset = ref(0)
@@ -482,6 +481,19 @@ function confirmTextFor(kind, detail) {
 }
 
 function takeoff() {
+  const r = selectedRoute.value
+  if (r) {
+    if (r.enabled === false) {
+      toast.warning('该航线已禁用，请先在航线规划中启用')
+      return
+    }
+    if (!routeAppliesToSelected(r)) {
+      toast.warning('所选航线不适用于当前无人机')
+      return
+    }
+    executeSelectedRoute({ fromTakeoff: true })
+    return
+  }
   ElMessageBox.prompt('起飞高度（米，相对 home）', '起飞', {
     inputValue: String(gotoForm.alt || 30),
     inputPattern: /^\d+(\.\d+)?$/,
@@ -489,6 +501,11 @@ function takeoff() {
   }).then(async ({ value }) => {
     await maybeCommand('takeoff', { alt: value }, confirmTextFor('起飞', `起飞到 ${value}m`))
   }).catch(() => {})
+}
+
+function routeAppliesToSelected(r) {
+  const tags = Array.isArray(r?.drone_tags) ? r.drone_tags : []
+  return tags.length === 0 || tags.includes(selectedId.value)
 }
 
 function land() {
@@ -500,6 +517,10 @@ function rtl() {
 }
 
 function goto() {
+  if (!telemetry.value?.armed) {
+    toast.warning('无人机尚未解锁/起飞，请先起飞')
+    return
+  }
   return maybeCommand(
     'goto',
     { lat: String(gotoForm.lat), lon: String(gotoForm.lon), alt: String(gotoForm.alt) },
@@ -507,10 +528,14 @@ function goto() {
   )
 }
 
-async function executeSelectedRoute() {
+async function executeSelectedRoute({ fromTakeoff = false } = {}) {
   const r = selectedRoute.value
   if (!r) {
     toast.warning('请先在顶部选择航线')
+    return
+  }
+  if (r.enabled === false) {
+    toast.warning('该航线已禁用，请先在航线规划中启用')
     return
   }
   if (!canCommand.value) {
@@ -518,15 +543,17 @@ async function executeSelectedRoute() {
     return
   }
   if (!(await ensureControl())) return
+  const startAlt = Math.round(Math.max(5, Number(r.waypoints?.[0]?.alt) || 0))
   try {
     await ElMessageBox.confirm(
-      `执行航线「${r.name}」？共 ${r.waypoints.length} 个航点。\n` +
+      (fromTakeoff ? `将先起飞并爬升至 ${startAlt}m，再飞往起点并按航线飞行。\n` : '') +
+        `执行航线「${r.name}」？共 ${r.waypoints.length} 个航点。\n` +
         `本次仅执行当前选中的无人机（${selected.value?.name || selectedId.value}）。\n` +
         `当前位置距起点 ${formatDistance(transitMeters.value)}，任务会先飞往起点，再按航点执行；` +
         `横向偏移 ${routeOffset.value}m；` +
         `结束后${END_ACTION_LABELS[r.end_action] || END_ACTION_LABELS.hold}。` +
         '（必要时服务端会自动起飞并延长租约）',
-      '执行航线',
+      fromTakeoff ? '起飞并执行航线' : '执行航线',
       { type: 'warning', confirmButtonText: '执行', cancelButtonText: '取消' }
     )
   } catch (e) {

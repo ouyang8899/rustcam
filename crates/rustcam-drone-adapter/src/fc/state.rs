@@ -113,6 +113,9 @@ pub struct VehicleState {
     /// 用于把"自己发出去的帧"与外部地面站区分开：帧头 id 与它相同的即是自己。
     source_system: u8,
     source_component: u8,
+    /// 飞控自身帧头 id，用于忽略飞控主动发出的指令帧（如请求下行消息）。
+    fc_system: u8,
+    fc_component: u8,
 }
 
 impl VehicleState {
@@ -156,6 +159,8 @@ impl VehicleState {
             external_gcs_seen: false,
             source_system: DEFAULT_SOURCE_SYSTEM,
             source_component: DEFAULT_SOURCE_COMPONENT,
+            fc_system: 0,
+            fc_component: 0,
         }
     }
 
@@ -167,6 +172,38 @@ impl VehicleState {
 
     pub fn is_online(&self, now_ms: i64, timeout_ms: u64) -> bool {
         self.last_heartbeat_ms > 0 && now_ms - self.last_heartbeat_ms <= timeout_ms as i64
+    }
+
+    /// 只有"第三方地面站真正下发动作指令"才算外部 GCS 抢占。
+    ///
+    /// 飞控自身会发 COMMAND_LONG（如 MAV_CMD_REQUEST_MESSAGE 请求下行消息），
+    /// 这类帧来自帧头 sysid/compid 与飞控一致，不能被当成外部地面站，否则
+    /// 会误清平台的控制权。
+    fn note_command(
+        &mut self,
+        command: u32,
+        source_system: u8,
+        source_component: u8,
+        changes: &mut Vec<StateChange>,
+    ) {
+        let is_self =
+            source_system == self.source_system && source_component == self.source_component;
+        if is_self {
+            return;
+        }
+        let is_fc = self.fc_system != 0
+            && source_system == self.fc_system
+            && source_component == self.fc_component;
+        const MAV_CMD_REQUEST_MESSAGE: u32 = 512;
+        if is_fc || command == MAV_CMD_REQUEST_MESSAGE {
+            return;
+        }
+        self.external_gcs_seen = true;
+        changes.push(StateChange::ExternalGcs {
+            system_id: source_system,
+            component_id: source_component,
+            commanding: true,
+        });
     }
 
     /// 应用一条 MAVLink 消息；返回需要上报的状态变更。
@@ -190,16 +227,11 @@ impl VehicleState {
             && source_component == self.source_component;
 
         match msg {
-            MavMessage::COMMAND_LONG(_) | MavMessage::COMMAND_INT(_) => {
-                // 外部 GCS 下发指令：设备级排他假设已失效。
-                if !is_self {
-                    self.external_gcs_seen = true;
-                    changes.push(StateChange::ExternalGcs {
-                        system_id: source_system,
-                        component_id: source_component,
-                        commanding: true,
-                    });
-                }
+            MavMessage::COMMAND_LONG(cmd) => {
+                self.note_command(cmd.command as u32, source_system, source_component, &mut changes);
+            }
+            MavMessage::COMMAND_INT(cmd) => {
+                self.note_command(cmd.command as u32, source_system, source_component, &mut changes);
             }
             MavMessage::HEARTBEAT(hb) => {
                 if hb.mavtype == MavType::MAV_TYPE_GCS && !is_self {
@@ -224,6 +256,9 @@ impl VehicleState {
                 if !is_fc {
                     return changes;
                 }
+
+                self.fc_system = source_system;
+                self.fc_component = source_component;
 
                 let autopilot = self.hint.resolve(hb.autopilot);
                 let armed = hb
@@ -679,6 +714,35 @@ mod tests {
         assert!(!changes
             .iter()
             .any(|c| matches!(c, StateChange::ExternalGcs { .. })));
+        assert!(!st.external_gcs_seen);
+    }
+
+    #[test]
+    fn fc_request_message_command_is_not_flagged() {
+        let mut st = VehicleState::new(AutopilotHint::Auto);
+        // PX4 心跳建立飞控身份 sysid 1 / compid 1
+        apply_fc(&mut st, px4_loiter_heartbeat(), 1_000);
+        // PX4 自己会发 MAV_CMD_REQUEST_MESSAGE（COMMAND_LONG 512）请求下行消息
+        let msg = MavMessage::COMMAND_LONG(COMMAND_LONG_DATA {
+            target_system: 255,
+            target_component: 190,
+            command: MavCmd::MAV_CMD_REQUEST_MESSAGE,
+            confirmation: 0,
+            param1: 0.0,
+            param2: 0.0,
+            param3: 0.0,
+            param4: 0.0,
+            param5: 0.0,
+            param6: 0.0,
+            param7: 0.0,
+        });
+        let changes = st.apply(msg, 2_000, 1, 1);
+        assert!(
+            !changes
+                .iter()
+                .any(|c| matches!(c, StateChange::ExternalGcs { .. })),
+            "飞控自身的请求指令不得被当成外部 GCS 抢占"
+        );
         assert!(!st.external_gcs_seen);
     }
 

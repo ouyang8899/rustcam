@@ -63,7 +63,7 @@ pub fn check_command(cmd: MavCmd, ctx: &FlightContext, rules: &PreflightRules) -
     };
 
     match cmd {
-        MavCmd::MAV_CMD_NAV_TAKEOFF => {
+        MavCmd::MAV_CMD_NAV_TAKEOFF | MavCmd::MAV_CMD_NAV_VTOL_TAKEOFF => {
             if ctx.gps_fix < rules.min_gps_fix {
                 return denied(&format!(
                     "gps fix {} is below the required {}",
@@ -228,6 +228,15 @@ mod tests {
             ),
             Verdict::Accept
         );
+        // The VTOL takeoff follows the same rules.
+        assert!(matches!(
+            check_command(
+                MavCmd::MAV_CMD_NAV_VTOL_TAKEOFF,
+                &grounded(),
+                &PreflightRules::default()
+            ),
+            Verdict::Reject { .. }
+        ));
     }
 
     #[test]
