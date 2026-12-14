@@ -42,6 +42,8 @@ impl AutopilotKind {
 pub enum VehicleClass {
     Copter,
     Plane,
+    /// Vertical take-off capable fixed wing.
+    Vtol,
     Rover,
     Sub,
     Unknown,
@@ -65,6 +67,9 @@ pub const PX4_SUB_MODE_AUTO_LAND: u32 = 6;
 pub const PX4_SUB_MODE_AUTO_RTGS: u32 = 7;
 pub const PX4_SUB_MODE_AUTO_FOLLOW_TARGET: u32 = 8;
 pub const PX4_SUB_MODE_AUTO_PRECLAND: u32 = 9;
+/// PX4 sub mode for a full VTOL takeoff (vertical climb, then transition to
+/// fixed wing). PX4 v1.9+ `PX4_CUSTOM_SUB_MODE_AUTO_VTOL_TAKEOFF`.
+pub const PX4_SUB_MODE_AUTO_VTOL_TAKEOFF: u32 = 10;
 
 /// PX4 custom_mode = (sub_mode << 24) | (main_mode << 16).
 pub fn px4_custom_mode(main_mode: u32, sub_mode: u32) -> u32 {
@@ -98,22 +103,28 @@ pub fn px4_mode_name(custom_mode: u32) -> String {
         PX4_SUB_MODE_AUTO_RTGS => "RTGS",
         PX4_SUB_MODE_AUTO_FOLLOW_TARGET => "FOLLOW_TARGET",
         PX4_SUB_MODE_AUTO_PRECLAND => "PRECLAND",
+        PX4_SUB_MODE_AUTO_VTOL_TAKEOFF => "VTOL_TAKEOFF",
         other => return format!("AUTO.{other}"),
     };
     format!("AUTO.{sub_name}")
 }
 
-pub fn ardupilot_vehicle_class(vehicle_type: MavType) -> VehicleClass {
+/// Airframe class of the vehicle, as reported in `HEARTBEAT.mavtype`.
+///
+/// The class decides how a command has to be phrased: a VTOL takes off
+/// differently from a multirotor, and ArduPilot reads its numeric modes
+/// differently per class.
+pub fn vehicle_class(vehicle_type: MavType) -> VehicleClass {
     match vehicle_type {
-        MavType::MAV_TYPE_FIXED_WING
-        | MavType::MAV_TYPE_VTOL_TAILSITTER_DUOROTOR
+        MavType::MAV_TYPE_FIXED_WING => VehicleClass::Plane,
+        MavType::MAV_TYPE_VTOL_TAILSITTER_DUOROTOR
         | MavType::MAV_TYPE_VTOL_TAILSITTER_QUADROTOR
         | MavType::MAV_TYPE_VTOL_TILTROTOR
         | MavType::MAV_TYPE_VTOL_TILTWING
         | MavType::MAV_TYPE_VTOL_FIXEDROTOR
         | MavType::MAV_TYPE_VTOL_TAILSITTER
         | MavType::MAV_TYPE_VTOL_GYRODYNE
-        | MavType::MAV_TYPE_VTOL_RESERVED5 => VehicleClass::Plane,
+        | MavType::MAV_TYPE_VTOL_RESERVED5 => VehicleClass::Vtol,
         MavType::MAV_TYPE_GROUND_ROVER | MavType::MAV_TYPE_SURFACE_BOAT => VehicleClass::Rover,
         MavType::MAV_TYPE_SUBMARINE => VehicleClass::Sub,
         MavType::MAV_TYPE_QUADROTOR
@@ -129,17 +140,17 @@ pub fn ardupilot_vehicle_class(vehicle_type: MavType) -> VehicleClass {
 
 /// ArduPilot custom_mode value that selects GUIDED.
 pub fn ardupilot_guided_mode(vehicle_type: MavType) -> u32 {
-    // Copter / Sub use GUIDED = 4; Plane / Rover use GUIDED = 15.
-    match ardupilot_vehicle_class(vehicle_type) {
-        VehicleClass::Plane | VehicleClass::Rover => 15,
+    // Copter / Sub use GUIDED = 4; Plane / VTOL / Rover use GUIDED = 15.
+    match vehicle_class(vehicle_type) {
+        VehicleClass::Plane | VehicleClass::Vtol | VehicleClass::Rover => 15,
         _ => 4,
     }
 }
 
 pub fn ardupilot_mode_name(vehicle_type: MavType, custom_mode: u32) -> String {
-    let name = match ardupilot_vehicle_class(vehicle_type) {
+    let name = match vehicle_class(vehicle_type) {
         VehicleClass::Copter => copter_mode_name(custom_mode),
-        VehicleClass::Plane => plane_mode_name(custom_mode),
+        VehicleClass::Plane | VehicleClass::Vtol => plane_mode_name(custom_mode),
         VehicleClass::Rover => rover_mode_name(custom_mode),
         VehicleClass::Sub => sub_mode_name(custom_mode),
         VehicleClass::Unknown => None,

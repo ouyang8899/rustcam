@@ -7,7 +7,7 @@ use ::mavlink::dialects::ardupilotmega::MavAutopilot;
 
 pub use rustcam_drone_fc::profile::{
     ardupilot_guided_mode, ardupilot_mode_name, px4_custom_mode, px4_mode_name, AutopilotKind,
-    PX4_MAIN_MODE_AUTO, PX4_SUB_MODE_AUTO_TAKEOFF,
+    PX4_MAIN_MODE_AUTO, PX4_SUB_MODE_AUTO_TAKEOFF, PX4_SUB_MODE_AUTO_VTOL_TAKEOFF,
 };
 
 /// 配置里的飞控类型提示；`auto` 表示完全按心跳识别。

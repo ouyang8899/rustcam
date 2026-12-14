@@ -15,18 +15,21 @@ use super::FcLink;
 use tokio::sync::mpsc;
 
 use rustcam_drone_core::command::status;
-use rustcam_drone_fc::components::{ComponentRole, ComponentTargets};
+use rustcam_drone_fc::components::{ ComponentRole, ComponentTargets };
 use rustcam_drone_proto::common as proto;
 
 use super::autopilot::{
     ardupilot_guided_mode, px4_custom_mode, AutopilotKind, PX4_MAIN_MODE_AUTO,
-    PX4_SUB_MODE_AUTO_TAKEOFF,
+    PX4_SUB_MODE_AUTO_TAKEOFF, PX4_SUB_MODE_AUTO_VTOL_TAKEOFF,
 };
+use rustcam_drone_fc::profile::{ vehicle_class, VehicleClass };
 
 const DEFAULT_TAKEOFF_ALT_M: f64 = 10.0;
 const DEFAULT_GOTO_ALT_M: f64 = 30.0;
-/// MAV_CMD_DO_MOUNT_CONTROL 的 param7：MAV_MOUNT_MODE_MAVLINK_TARGETING = 2。
+/// `MAV_CMD_DO_MOUNT_CONTROL` 的 param7：MAV_MOUNT_MODE_MAVLINK_TARGETING = 2。
 const MOUNT_MODE_MAVLINK_TARGETING: f32 = 2.0;
+/// `MAV_CMD_COMPONENT_ARM_DISARM` param1: 1 = arm, 0 = disarm.
+const ARM_ACTION_ARM: f32 = 1.0;
 /// 只发送位置（忽略速度 / 加速度 / 偏航 / 偏航角速度）的 type_mask。
 const POSITION_ONLY_MASK: PositionTargetTypemask = PositionTargetTypemask::from_bits_truncate(
     PositionTargetTypemask::POSITION_TARGET_TYPEMASK_VX_IGNORE.bits()
@@ -38,6 +41,29 @@ const POSITION_ONLY_MASK: PositionTargetTypemask = PositionTargetTypemask::from_
         | PositionTargetTypemask::POSITION_TARGET_TYPEMASK_YAW_IGNORE.bits()
         | PositionTargetTypemask::POSITION_TARGET_TYPEMASK_YAW_RATE_IGNORE.bits(),
 );
+
+/// Home position as reported by the flight controller.
+///
+/// The platform speaks in height above home while PX4 navigation commands
+/// want AMSL, so every altitude handed to the autopilot is converted here.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Home {
+    pub lat: f64,
+    pub lon: f64,
+    /// Home altitude above sea level, in meters.
+    pub alt: f64,
+}
+
+impl Home {
+    /// Height above home converted to AMSL; unchanged when home is unknown.
+    fn amsl(&self, height_above_home: f64) -> f64 {
+        if self.alt > 0.0 {
+            self.alt + height_above_home
+        } else {
+            height_above_home
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanError(pub String);
@@ -155,7 +181,7 @@ pub fn plan(
     vehicle_type: MavType,
     target_system: u8,
     targets: &ComponentTargets,
-    home_alt: f64,
+    home: Home,
     kind: &str,
     params: &HashMap<String, String>,
 ) -> Result<CommandPlan, PlanError> {
@@ -166,6 +192,7 @@ pub fn plan(
             vehicle_type,
             target_system,
             target_component,
+            home,
             params,
         ),
         "land" => Ok(CommandPlan {
@@ -199,7 +226,7 @@ pub fn plan(
             vehicle_type,
             target_system,
             target_component,
-            home_alt,
+            home,
             params,
         ),
         "gimbal" => plan_gimbal(target_system, target_component, params),
@@ -209,11 +236,17 @@ pub fn plan(
     }
 }
 
+/// Takeoff plan: arm, switch mode, then let the autopilot climb.
+///
+/// The airframe decides how the vehicle leaves the ground: a multirotor
+/// climbs straight up, a fixed wing rolls into the air, and a VTOL climbs
+/// vertically, transitions to fixed wing and loiters at the home point.
 fn plan_takeoff(
     autopilot: AutopilotKind,
     vehicle_type: MavType,
     target_system: u8,
     target_component: u8,
+    home: Home,
     params: &HashMap<String, String>,
 ) -> Result<CommandPlan, PlanError> {
     let alt = param_f64(params, "alt")?.unwrap_or(DEFAULT_TAKEOFF_ALT_M);
@@ -225,32 +258,149 @@ fn plan_takeoff(
 
     let mut steps = Vec::new();
     match autopilot {
-        AutopilotKind::Px4 => steps.push(Step {
-            message: set_mode(
-                target_system,
-                target_component,
-                px4_custom_mode(PX4_MAIN_MODE_AUTO, PX4_SUB_MODE_AUTO_TAKEOFF),
-            ),
-            wait_ack: None,
-            label: "px4_mode_auto_takeoff",
-        }),
-        AutopilotKind::ArduPilot => steps.push(Step {
-            message: set_mode(target_system, target_component, ardupilot_guided_mode(vehicle_type)),
-            wait_ack: None,
-            label: "ardupilot_mode_guided",
-        }),
-        _ => {}
+        AutopilotKind::Px4 => {
+            steps.push(Step {
+                message: arm(target_system, target_component),
+                wait_ack: Some(MavCmd::MAV_CMD_COMPONENT_ARM_DISARM as u32 as u16),
+                label: "arm",
+            });
+
+            match vehicle_class(vehicle_type) {
+                VehicleClass::Vtol => {
+                    // A VTOL needs its own mode and command: climb vertically,
+                    // transition to fixed wing, then loiter at the home point.
+                    steps.push(Step {
+                        message: px4_set_mode(
+                            target_system,
+                            px4_custom_mode(
+                                PX4_MAIN_MODE_AUTO,
+                                PX4_SUB_MODE_AUTO_VTOL_TAKEOFF,
+                            ),
+                        ),
+                        wait_ack: None,
+                        label: "px4_mode_auto_vtol_takeoff",
+                    });
+                    steps.push(Step {
+                        message: command_long(
+                            target_system,
+                            target_component,
+                            MavCmd::MAV_CMD_NAV_VTOL_TAKEOFF,
+                            [
+                                alt as f32,      // param1: loiter height above takeoff altitude
+                                0.0,             // param2: transition direction (0 = towards the loiter point)
+                                0.0,             // param3
+                                f32::NAN,        // param4: yaw (NaN = keep current heading)
+                                home.lat as f32, // param5: loiter latitude
+                                home.lon as f32, // param6: loiter longitude
+                                home.amsl(alt) as f32, // param7: transition altitude (AMSL)
+                            ],
+                        ),
+                        wait_ack: Some(MavCmd::MAV_CMD_NAV_VTOL_TAKEOFF as u32 as u16),
+                        label: "nav_vtol_takeoff",
+                    });
+                }
+                VehicleClass::Plane => {
+                    // A fixed wing rolls towards the loiter point, so it needs
+                    // a real position instead of "stay where you are".
+                    steps.push(Step {
+                        message: px4_set_mode(
+                            target_system,
+                            px4_custom_mode(PX4_MAIN_MODE_AUTO, PX4_SUB_MODE_AUTO_TAKEOFF),
+                        ),
+                        wait_ack: None,
+                        label: "px4_mode_auto_takeoff",
+                    });
+                    steps.push(Step {
+                        message: command_long(
+                            target_system,
+                            target_component,
+                            MavCmd::MAV_CMD_NAV_TAKEOFF,
+                            [
+                                0.0,
+                                0.0,
+                                0.0,
+                                f32::NAN,
+                                home.lat as f32,
+                                home.lon as f32,
+                                home.amsl(alt) as f32,
+                            ],
+                        ),
+                        wait_ack: Some(MavCmd::MAV_CMD_NAV_TAKEOFF as u32 as u16),
+                        label: "nav_takeoff",
+                    });
+                }
+                _ => {
+                    steps.push(Step {
+                        message: px4_set_mode(
+                            target_system,
+                            px4_custom_mode(PX4_MAIN_MODE_AUTO, PX4_SUB_MODE_AUTO_TAKEOFF),
+                        ),
+                        wait_ack: None,
+                        label: "px4_mode_auto_takeoff",
+                    });
+                    steps.push(Step {
+                        message: command_long(
+                            target_system,
+                            target_component,
+                            MavCmd::MAV_CMD_NAV_TAKEOFF,
+                            [
+                                0.0,
+                                0.0,
+                                0.0,
+                                f32::NAN,
+                                f32::NAN, // param5: latitude (NaN = current position)
+                                f32::NAN, // param6: longitude (NaN = current position)
+                                home.amsl(alt) as f32,
+                            ],
+                        ),
+                        wait_ack: Some(MavCmd::MAV_CMD_NAV_TAKEOFF as u32 as u16),
+                        label: "nav_takeoff",
+                    });
+                }
+            }
+        }
+        AutopilotKind::ArduPilot => {
+            steps.push(Step {
+                message: arm(target_system, target_component),
+                wait_ack: Some(MavCmd::MAV_CMD_COMPONENT_ARM_DISARM as u32 as u16),
+                label: "arm",
+            });
+            steps.push(Step {
+                message: set_mode(target_system, target_component, ardupilot_guided_mode(vehicle_type)),
+                wait_ack: None,
+                label: "ardupilot_mode_guided",
+            });
+            steps.push(Step {
+                message: command_long(
+                    target_system,
+                    target_component,
+                    MavCmd::MAV_CMD_NAV_TAKEOFF,
+                    // ArduPilot reads the takeoff altitude above home and takes
+                    // lat/lon 0 as "stay at the current position".
+                    [0.0, 0.0, 0.0, f32::NAN, 0.0, 0.0, alt as f32],
+                ),
+                wait_ack: Some(MavCmd::MAV_CMD_NAV_TAKEOFF as u32 as u16),
+                label: "nav_takeoff",
+            });
+        }
+        _ => {
+            steps.push(Step {
+                message: arm(target_system, target_component),
+                wait_ack: Some(MavCmd::MAV_CMD_COMPONENT_ARM_DISARM as u32 as u16),
+                label: "arm",
+            });
+            steps.push(Step {
+                message: command_long(
+                    target_system,
+                    target_component,
+                    MavCmd::MAV_CMD_NAV_TAKEOFF,
+                    [0.0, 0.0, 0.0, f32::NAN, f32::NAN, f32::NAN, alt as f32],
+                ),
+                wait_ack: Some(MavCmd::MAV_CMD_NAV_TAKEOFF as u32 as u16),
+                label: "nav_takeoff",
+            });
+        }
     }
-    steps.push(Step {
-        message: command_long(
-            target_system,
-            target_component,
-            MavCmd::MAV_CMD_NAV_TAKEOFF,
-            [0.0, 0.0, 0.0, f32::NAN, 0.0, 0.0, alt as f32],
-        ),
-        wait_ack: Some(MavCmd::MAV_CMD_NAV_TAKEOFF as u32 as u16),
-        label: "nav_takeoff",
-    });
 
     Ok(CommandPlan {
         steps,
@@ -263,7 +413,7 @@ fn plan_goto(
     vehicle_type: MavType,
     target_system: u8,
     target_component: u8,
-    home_alt: f64,
+    home: Home,
     params: &HashMap<String, String>,
 ) -> Result<CommandPlan, PlanError> {
     let lat = param_f64(params, "lat")?.ok_or_else(|| PlanError("goto requires `lat`".into()))?;
@@ -283,7 +433,7 @@ fn plan_goto(
         // DO_REPOSITION 的 alt 参数是 **AMSL**（海拔），而产品侧给的是相对起飞点高度，
         // 因此这里要加上 home_alt 换算（规则 §7.4）。
         AutopilotKind::Px4 => {
-            let alt_amsl = if home_alt > 0.0 { home_alt + alt } else { alt };
+            let alt_amsl = home.amsl(alt);
             Ok(CommandPlan {
                 steps: vec![Step {
                     message: command_long(
@@ -491,6 +641,34 @@ fn set_mode(target_system: u8, target_component: u8, custom_mode: u32) -> MavMes
     )
 }
 
+/// PX4 模式切换。
+///
+/// PX4 用自己的 `px4_custom_mode` 联合体解码 `MAVLINK_SET_MODE`：主模式在
+/// bit 16..23，子模式在 bit 24..31。`MAV_CMD_DO_SET_MODE` 在 PX4 上不可用：
+/// PX4 把 COMMAND_LONG 的参数原样转成内部指令，`param2` 被当作**主模式字节**、
+/// `param3` 被当作**子模式字节**读取，打包后的 custom_mode 落到主模式 0 上，
+/// 飞控会以 "Unsupported main mode" 拒绝切换。
+#[allow(deprecated)] // SET_MODE 已被 MAVLink 规范废弃，但 PX4 只正确解码这一条
+fn px4_set_mode(target_system: u8, custom_mode: u32) -> MavMessage {
+    use ::mavlink::dialects::ardupilotmega::SET_MODE_DATA;
+
+    MavMessage::SET_MODE(SET_MODE_DATA {
+        target_system,
+        base_mode: MavModeFlag::MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
+        custom_mode,
+    })
+}
+
+/// 解锁；PARAM2 保持 0 表示走正常的解锁前检查。
+fn arm(target_system: u8, target_component: u8) -> MavMessage {
+    command_long(
+        target_system,
+        target_component,
+        MavCmd::MAV_CMD_COMPONENT_ARM_DISARM,
+        [ARM_ACTION_ARM, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    )
+}
+
 #[allow(deprecated)] // MAV_FRAME_GLOBAL_RELATIVE_ALT_INT 是 GLOBAL_INT 消息的既有取值
 fn position_target(
     target_system: u8,
@@ -551,17 +729,31 @@ fn reply(
     }
 }
 
+/// A sink for the MAVLink messages of one command plan.
+///
+/// The trait keeps the plan execution testable: a test can replace the
+/// flight-controller link with a fake that answers the ACKs.
+pub trait PlanSink {
+    async fn send(&self, header: &MavHeader, msg: &MavMessage) -> anyhow::Result<()>;
+}
+
+impl PlanSink for FcLink {
+    async fn send(&self, header: &MavHeader, msg: &MavMessage) -> anyhow::Result<()> {
+        FcLink::send(self, header, msg).await
+    }
+}
+
 /// 执行一条指令：发送 MAVLink 序列并等待 COMMAND_ACK。
 #[allow(clippy::too_many_arguments)]
-pub async fn execute(
-    link: &FcLink,
+pub async fn execute<S: PlanSink>(
+    sink: &S,
     header: MavHeader,
     pending: &PendingCommands,
     autopilot: AutopilotKind,
     vehicle_type: MavType,
     target_system: u8,
     targets: &ComponentTargets,
-    home_alt: f64,
+    home: Home,
     timeout: Duration,
     cmd: &proto::Command,
 ) -> proto::CommandReply {
@@ -586,7 +778,7 @@ pub async fn execute(
         vehicle_type,
         target_system,
         targets,
-        home_alt,
+        home,
         &cmd.r#type,
         &cmd.params,
     ) {
@@ -594,17 +786,18 @@ pub async fn execute(
         Err(e) => return reply(cmd, status::REJECTED, 400, e.to_string()),
     };
 
-    let mut ack_rx = None;
+    let mut acked = false;
     for (idx, step) in plan.steps.iter().enumerate() {
-        if let Some(command) = step.wait_ack {
-            match pending.register(command, &cmd.cmd_id) {
-                Ok(rx) => ack_rx = Some((command, rx)),
+        let ack_rx = match step.wait_ack {
+            Some(command) => match pending.register(command, &cmd.cmd_id) {
+                Ok(rx) => Some((command, rx)),
                 Err(e) => return reply(cmd, status::FAILED, 409, e.to_string()),
-            }
-        }
+            },
+            None => None,
+        };
 
-        if let Err(e) = link.send(&header, &step.message).await {
-            if let Some(command) = step.wait_ack {
+        if let Err(e) = sink.send(&header, &step.message).await {
+            if let Some((command, _)) = ack_rx {
                 pending.remove(command);
             }
             return reply(
@@ -615,65 +808,85 @@ pub async fn execute(
             );
         }
 
+        // 每一步的回执都要等到再发下一步：解锁失败、模式切换失败都不能
+        // 被后面那条指令的 "accepted" 盖过去。
+        if let Some((command, mut rx)) = ack_rx {
+            match wait_ack(&mut rx, command, budget, started).await {
+                Ok(MavResult::MAV_RESULT_ACCEPTED) => {
+                    acked = true;
+                }
+                Ok(result) => {
+                    pending.remove(command);
+                    return reply(
+                        cmd,
+                        status::FAILED,
+                        502,
+                        format!("COMMAND_ACK rejected: {result:?}"),
+                    );
+                }
+                Err(failure) => {
+                    pending.remove(command);
+                    return reply(cmd, failure.status, failure.code, failure.message);
+                }
+            }
+        }
+
         // 模式切换与随后的动作指令之间留一点时间，避免飞控还没切完模式就收到动作。
         if step.wait_ack.is_none() && idx + 1 < plan.steps.len() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 
-    let Some((ack_command, mut rx)) = ack_rx else {
-        return reply(
-            cmd,
-            status::ACCEPTED,
-            202,
-            "dispatched (no MAVLink ACK for this command)",
-        );
-    };
+    if acked {
+        return reply(cmd, status::ACCEPTED, 200, "COMMAND_ACK accepted");
+    }
 
+    reply(
+        cmd,
+        status::ACCEPTED,
+        202,
+        "dispatched (no MAVLink ACK for this command)",
+    )
+}
+
+/// 一条指令的 ACK 没有按期到达。
+struct AckFailure {
+    status: &'static str,
+    code: i32,
+    message: String,
+}
+
+/// 等待一条指令的 COMMAND_ACK；`IN_PROGRESS` 表示还在执行，继续等。
+async fn wait_ack(
+    rx: &mut mpsc::UnboundedReceiver<MavResult>,
+    command: u16,
+    budget: Duration,
+    started: std::time::Instant,
+) -> Result<MavResult, AckFailure> {
     loop {
         let elapsed = started.elapsed();
         let remaining = budget.saturating_sub(elapsed);
         if remaining.is_zero() {
-            pending.remove(ack_command);
-            return reply(
-                cmd,
-                status::TIMEOUT,
-                408,
-                format!("no COMMAND_ACK for command {ack_command} within {budget:?}"),
-            );
+            return Err(AckFailure {
+                status: status::TIMEOUT,
+                code: 408,
+                message: format!("no COMMAND_ACK for command {command} within {budget:?}"),
+            });
         }
-        match tokio::time::timeout(remaining, rx.recv()).await {
-            Err(_) => {
-                pending.remove(ack_command);
-                return reply(
-                    cmd,
-                    status::TIMEOUT,
-                    408,
-                    format!("no COMMAND_ACK for command {ack_command} within {budget:?}"),
-                );
-            }
-            Ok(None) => {
-                pending.remove(ack_command);
-                return reply(
-                    cmd,
-                    status::FAILED,
-                    502,
-                    format!("ACK channel closed for command {ack_command}"),
-                );
-            }
+        return match tokio::time::timeout(remaining, rx.recv()).await {
+            Err(_) => Err(AckFailure {
+                status: status::TIMEOUT,
+                code: 408,
+                message: format!("no COMMAND_ACK for command {command} within {budget:?}"),
+            }),
+            Ok(None) => Err(AckFailure {
+                status: status::FAILED,
+                code: 502,
+                message: format!("ACK channel closed for command {command}"),
+            }),
             Ok(Some(MavResult::MAV_RESULT_IN_PROGRESS)) => continue,
-            Ok(Some(MavResult::MAV_RESULT_ACCEPTED)) => {
-                return reply(cmd, status::ACCEPTED, 200, "COMMAND_ACK accepted");
-            }
-            Ok(Some(result)) => {
-                return reply(
-                    cmd,
-                    status::FAILED,
-                    502,
-                    format!("COMMAND_ACK rejected: {result:?}"),
-                );
-            }
-        }
+            Ok(Some(result)) => Ok(result),
+        };
     }
 }
 
@@ -683,6 +896,7 @@ mod tests {
 
     use super::*;
     use ::mavlink::dialects::ardupilotmega::MavMountMode;
+    use std::sync::Arc;
 
     fn params(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         pairs
@@ -707,55 +921,195 @@ mod tests {
         }
     }
 
+    fn home() -> Home {
+        Home {
+            lat: 31.2304,
+            lon: 121.4737,
+            alt: 0.0,
+        }
+    }
+
+    fn home_at(alt: f64) -> Home {
+        Home { alt, ..home() }
+    }
+
+    /// PX4 模式切换用的 SET_MODE 消息。
+    fn set_mode_of(msg: &MavMessage) -> u32 {
+        match msg {
+            MavMessage::SET_MODE(m) => m.custom_mode,
+            other => panic!("expected SET_MODE, got {other:?}"),
+        }
+    }
+
     #[test]
-    fn px4_takeoff_sets_auto_takeoff_then_commands() {
+    fn px4_takeoff_arms_switches_mode_then_climbs() {
         let plan = plan(
             AutopilotKind::Px4,
             MavType::MAV_TYPE_QUADROTOR,
             1,
             &targets(),
-            0.0,
+            home(),
             "takeoff",
             &params(&[("alt", "15")]),
         )
         .unwrap();
         assert!(plan.expects_ack);
-        assert_eq!(plan.steps.len(), 2);
+        assert_eq!(plan.steps.len(), 3);
 
-        let mode = command_long_of(&plan.steps[0].message);
-        assert_eq!(mode.command, MavCmd::MAV_CMD_DO_SET_MODE);
-        assert!(
-            (mode.param2 - px4_custom_mode(PX4_MAIN_MODE_AUTO, PX4_SUB_MODE_AUTO_TAKEOFF) as f32)
-                .abs()
-                < 1e-3
+        let arm = command_long_of(&plan.steps[0].message);
+        assert_eq!(arm.command, MavCmd::MAV_CMD_COMPONENT_ARM_DISARM);
+        assert!((arm.param1 - 1.0).abs() < 1e-6);
+        assert_eq!(
+            plan.steps[0].wait_ack,
+            Some(MavCmd::MAV_CMD_COMPONENT_ARM_DISARM as u32 as u16)
         );
-        assert_eq!(mode.target_system, 1);
-        let takeoff = command_long_of(&plan.steps[1].message);
+
+        assert_eq!(
+            set_mode_of(&plan.steps[1].message),
+            px4_custom_mode(PX4_MAIN_MODE_AUTO, PX4_SUB_MODE_AUTO_TAKEOFF)
+        );
+
+        let takeoff = command_long_of(&plan.steps[2].message);
         assert_eq!(takeoff.command, MavCmd::MAV_CMD_NAV_TAKEOFF);
         assert!((takeoff.param7 - 15.0).abs() < 1e-6);
         assert_eq!(
-            plan.steps[1].wait_ack,
+            plan.steps[2].wait_ack,
             Some(MavCmd::MAV_CMD_NAV_TAKEOFF as u32 as u16)
         );
     }
 
+    /// PX4 把 DO_SET_MODE 的 param2 当主模式字节读，打包的 custom_mode 会被
+    /// 拒成 "Unsupported main mode"；模式切换必须走 SET_MODE。
     #[test]
-    fn ardupilot_takeoff_enters_guided_first() {
+    fn px4_mode_switch_uses_set_mode() {
+        let plan = plan(
+            AutopilotKind::Px4,
+            MavType::MAV_TYPE_QUADROTOR,
+            1,
+            &targets(),
+            home(),
+            "takeoff",
+            &params(&[("alt", "15")]),
+        )
+        .unwrap();
+        assert!(matches!(plan.steps[1].message, MavMessage::SET_MODE(_)));
+        for step in &plan.steps {
+            if let MavMessage::COMMAND_LONG(c) = &step.message {
+                assert_ne!(
+                    c.command,
+                    MavCmd::MAV_CMD_DO_SET_MODE,
+                    "PX4 misreads DO_SET_MODE parameters"
+                );
+            }
+        }
+    }
+
+    /// 多旋翼起飞原地爬升：经纬度传 NaN，飞控才认"当前位置"。
+    #[test]
+    fn px4_takeoff_keeps_the_current_position_for_a_multirotor() {
+        let plan = plan(
+            AutopilotKind::Px4,
+            MavType::MAV_TYPE_QUADROTOR,
+            1,
+            &targets(),
+            home(),
+            "takeoff",
+            &params(&[("alt", "15")]),
+        )
+        .unwrap();
+        let takeoff = command_long_of(&plan.steps[2].message);
+        assert!(takeoff.param5.is_nan());
+        assert!(takeoff.param6.is_nan());
+    }
+
+    /// 固定翼要朝一个真实方位滑跑起飞。
+    #[test]
+    fn px4_fixed_wing_takeoff_targets_the_home_point() {
+        let plan = plan(
+            AutopilotKind::Px4,
+            MavType::MAV_TYPE_FIXED_WING,
+            1,
+            &targets(),
+            home(),
+            "takeoff",
+            &params(&[("alt", "15")]),
+        )
+        .unwrap();
+        let takeoff = command_long_of(&plan.steps[2].message);
+        assert_eq!(takeoff.command, MavCmd::MAV_CMD_NAV_TAKEOFF);
+        assert!((takeoff.param5 - 31.2304).abs() < 1e-3);
+        assert!((takeoff.param6 - 121.4737).abs() < 1e-3);
+    }
+
+    /// 垂起固定翼要用自己的模式与指令：垂直爬升后转换到固定翼。
+    #[test]
+    fn px4_vtol_takeoff_uses_the_vtol_command() {
+        let plan = plan(
+            AutopilotKind::Px4,
+            MavType::MAV_TYPE_VTOL_TAILSITTER_DUOROTOR,
+            1,
+            &targets(),
+            home(),
+            "takeoff",
+            &params(&[("alt", "30")]),
+        )
+        .unwrap();
+        assert_eq!(
+            set_mode_of(&plan.steps[1].message),
+            px4_custom_mode(PX4_MAIN_MODE_AUTO, PX4_SUB_MODE_AUTO_VTOL_TAKEOFF)
+        );
+        let takeoff = command_long_of(&plan.steps[2].message);
+        assert_eq!(takeoff.command, MavCmd::MAV_CMD_NAV_VTOL_TAKEOFF);
+        assert!((takeoff.param5 - 31.2304).abs() < 1e-3);
+        assert!((takeoff.param6 - 121.4737).abs() < 1e-3);
+        assert_eq!(
+            plan.steps[2].wait_ack,
+            Some(MavCmd::MAV_CMD_NAV_VTOL_TAKEOFF as u32 as u16)
+        );
+    }
+
+    /// PX4 的导航指令要 AMSL，产品侧给的是相对起飞点的高度。
+    #[test]
+    fn px4_takeoff_converts_relative_alt_to_amsl() {
+        let plan = plan(
+            AutopilotKind::Px4,
+            MavType::MAV_TYPE_QUADROTOR,
+            1,
+            &targets(),
+            home_at(100.0),
+            "takeoff",
+            &params(&[("alt", "15")]),
+        )
+        .unwrap();
+        let takeoff = command_long_of(&plan.steps[2].message);
+        assert!(
+            (takeoff.param7 - 115.0).abs() < 1e-3,
+            "相对高度 15m + home 100m 应换算为 AMSL 115m，实际 {}",
+            takeoff.param7
+        );
+    }
+
+    #[test]
+    fn ardupilot_takeoff_arms_and_enters_guided() {
         let plan = plan(
             AutopilotKind::ArduPilot,
             MavType::MAV_TYPE_QUADROTOR,
             1,
             &targets(),
-            0.0,
+            home(),
             "takeoff",
             &HashMap::new(),
         )
         .unwrap();
-        let mode = command_long_of(&plan.steps[0].message);
+        assert_eq!(plan.steps.len(), 3);
+        let arm = command_long_of(&plan.steps[0].message);
+        assert_eq!(arm.command, MavCmd::MAV_CMD_COMPONENT_ARM_DISARM);
+        let mode = command_long_of(&plan.steps[1].message);
         assert_eq!(mode.command, MavCmd::MAV_CMD_DO_SET_MODE);
         assert!((mode.param2 - 4.0).abs() < 1e-6);
+        // ArduPilot 的起飞高度是相对起飞点的。
         assert!(
-            (command_long_of(&plan.steps[1].message).param7 - DEFAULT_TAKEOFF_ALT_M as f32).abs()
+            (command_long_of(&plan.steps[2].message).param7 - DEFAULT_TAKEOFF_ALT_M as f32).abs()
                 < 1e-6
         );
     }
@@ -767,7 +1121,7 @@ mod tests {
             MavType::MAV_TYPE_QUADROTOR,
             1,
             &targets(),
-            0.0,
+            home(),
             "takeoff",
             &params(&[("alt", "900")]),
         )
@@ -778,7 +1132,7 @@ mod tests {
             MavType::MAV_TYPE_QUADROTOR,
             1,
             &targets(),
-            0.0,
+            home(),
             "takeoff",
             &params(&[("alt", "abc")]),
         )
@@ -792,7 +1146,7 @@ mod tests {
             MavType::MAV_TYPE_QUADROTOR,
             1,
             &targets(),
-            0.0,
+            home(),
             "land",
             &HashMap::new(),
         )
@@ -807,7 +1161,7 @@ mod tests {
             MavType::MAV_TYPE_QUADROTOR,
             1,
             &targets(),
-            0.0,
+            home(),
             "rtl",
             &HashMap::new(),
         )
@@ -825,7 +1179,7 @@ mod tests {
             MavType::MAV_TYPE_QUADROTOR,
             1,
             &targets(),
-            0.0,
+            home(),
             "goto",
             &params(&[("lat", "31.2304"), ("lon", "121.4737"), ("alt", "25")]),
         )
@@ -850,7 +1204,7 @@ mod tests {
             MavType::MAV_TYPE_QUADROTOR,
             1,
             &targets(),
-            100.0,
+            home_at(100.0),
             "goto",
             &params(&[("lat", "31.2304"), ("lon", "121.4737"), ("alt", "25")]),
         )
@@ -870,7 +1224,7 @@ mod tests {
             MavType::MAV_TYPE_QUADROTOR,
             1,
             &targets(),
-            0.0,
+            home(),
             "goto",
             &params(&[("lat", "31.2304"), ("lon", "121.4737")]),
         )
@@ -908,7 +1262,7 @@ mod tests {
             MavType::MAV_TYPE_QUADROTOR,
             1,
             &targets(),
-            0.0,
+            home(),
             "goto",
             &params(&[("lat", "31.0")]),
         )
@@ -918,7 +1272,7 @@ mod tests {
             MavType::MAV_TYPE_QUADROTOR,
             1,
             &targets(),
-            0.0,
+            home(),
             "goto",
             &params(&[("lat", "91.0"), ("lon", "121.0")]),
         )
@@ -932,7 +1286,7 @@ mod tests {
             MavType::MAV_TYPE_QUADROTOR,
             1,
             &targets(),
-            0.0,
+            home(),
             "gimbal",
             &params(&[("pitch", "-30"), ("yaw", "45")]),
         )
@@ -956,7 +1310,7 @@ mod tests {
             MavType::MAV_TYPE_QUADROTOR,
             1,
             &targets(),
-            0.0,
+            home(),
             "camera",
             &params(&[("action", "photo"), ("count", "3")]),
         )
@@ -970,7 +1324,7 @@ mod tests {
             MavType::MAV_TYPE_QUADROTOR,
             1,
             &targets(),
-            0.0,
+            home(),
             "camera",
             &params(&[("action", "video_start")]),
         )
@@ -985,7 +1339,7 @@ mod tests {
             MavType::MAV_TYPE_QUADROTOR,
             1,
             &targets(),
-            0.0,
+            home(),
             "camera",
             &params(&[("action", "video_stop")]),
         )
@@ -1000,7 +1354,7 @@ mod tests {
             MavType::MAV_TYPE_QUADROTOR,
             1,
             &targets(),
-            0.0,
+            home(),
             "camera",
             &params(&[("action", "selfie")]),
         )
@@ -1014,7 +1368,7 @@ mod tests {
             MavType::MAV_TYPE_QUADROTOR,
             1,
             &targets(),
-            0.0,
+            home(),
             "self_destruct",
             &HashMap::new(),
         )
@@ -1030,7 +1384,7 @@ mod tests {
             MavType::MAV_TYPE_QUADROTOR,
             1,
             &targets(),
-            0.0,
+            home(),
             "camera",
             &params(&[("action", "photo")]),
         )
@@ -1047,7 +1401,7 @@ mod tests {
             MavType::MAV_TYPE_QUADROTOR,
             1,
             &targets(),
-            0.0,
+            home(),
             "gimbal",
             &params(&[("pitch", "10")]),
         )
@@ -1056,9 +1410,9 @@ mod tests {
         assert_eq!(c.target_component, 154);
     }
 
-    /// 模式切换与动作指令都发往飞控组件：组件号不写死。
+    /// 指令都发往飞控组件：组件号不写死。
     #[test]
-    fn mode_switch_uses_the_assigned_autopilot_component() {
+    fn commands_target_the_assigned_autopilot_component() {
         let targets = ComponentTargets {
             autopilot: 42,
             camera: 100,
@@ -1069,13 +1423,13 @@ mod tests {
             MavType::MAV_TYPE_QUADROTOR,
             1,
             &targets,
-            0.0,
+            home(),
             "takeoff",
             &params(&[("alt", "10")]),
         )
         .unwrap();
         assert_eq!(command_long_of(&plan.steps[0].message).target_component, 42);
-        assert_eq!(command_long_of(&plan.steps[1].message).target_component, 42);
+        assert_eq!(command_long_of(&plan.steps[2].message).target_component, 42);
     }
 
     #[test]
@@ -1084,6 +1438,119 @@ mod tests {
         assert_eq!(role_of("rtl"), ComponentRole::Autopilot);
         assert_eq!(role_of("camera"), ComponentRole::Camera);
         assert_eq!(role_of("gimbal"), ComponentRole::Gimbal);
+    }
+
+    /// A fake flight controller: it records the messages and acknowledges the
+    /// commands the plan waits for.
+    struct FakeFc {
+        pending: Arc<PendingCommands>,
+        seen: Arc<std::sync::Mutex<Vec<MavMessage>>>,
+        /// Command id that must be refused instead of acknowledged.
+        reject: Option<u16>,
+    }
+
+    impl PlanSink for FakeFc {
+        async fn send(&self, _header: &MavHeader, msg: &MavMessage) -> anyhow::Result<()> {
+            self.seen.lock().unwrap().push(msg.clone());
+            let command = match msg {
+                MavMessage::COMMAND_LONG(c) => c.command as u16,
+                _ => return Ok(()),
+            };
+            let result = if self.reject == Some(command) {
+                MavResult::MAV_RESULT_DENIED
+            } else {
+                MavResult::MAV_RESULT_ACCEPTED
+            };
+            self.pending.resolve(command, result);
+            Ok(())
+        }
+    }
+
+    fn takeoff_command() -> proto::Command {
+        proto::Command {
+            cmd_id: "cmd-1".to_string(),
+            drone_tag: "drone-1".to_string(),
+            r#type: "takeoff".to_string(),
+            params: [("alt".to_string(), "15".to_string())]
+                .into_iter()
+                .collect(),
+            deadline_ms: 0,
+            operator: "test".to_string(),
+        }
+    }
+
+    /// 解锁、模式切换、起飞三步都要按顺序发出，每一步都要等到自己的回执。
+    #[tokio::test]
+    async fn execute_arms_switches_mode_and_waits_for_every_ack() {
+        let pending = Arc::new(PendingCommands::new());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = FakeFc {
+            pending: pending.clone(),
+            seen: seen.clone(),
+            reject: None,
+        };
+        let reply = execute(
+            &sink,
+            MavHeader {
+                system_id: 1,
+                component_id: 1,
+                sequence: 0,
+            },
+            &pending,
+            AutopilotKind::Px4,
+            MavType::MAV_TYPE_QUADROTOR,
+            1,
+            &targets(),
+            home(),
+            Duration::from_secs(5),
+            &takeoff_command(),
+        )
+        .await;
+        assert_eq!(reply.status, status::ACCEPTED, "{}", reply.message);
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        assert_eq!(
+            command_long_of(&seen[0]).command,
+            MavCmd::MAV_CMD_COMPONENT_ARM_DISARM
+        );
+        assert!(matches!(seen[1], MavMessage::SET_MODE(_)));
+        assert_eq!(
+            command_long_of(&seen[2]).command,
+            MavCmd::MAV_CMD_NAV_TAKEOFF
+        );
+    }
+
+    /// 解锁被拒时不能再发后面的指令。
+    #[tokio::test]
+    async fn execute_stops_when_a_step_is_refused() {
+        let pending = Arc::new(PendingCommands::new());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = FakeFc {
+            pending: pending.clone(),
+            seen: seen.clone(),
+            reject: Some(MavCmd::MAV_CMD_COMPONENT_ARM_DISARM as u16),
+        };
+        let reply = execute(
+            &sink,
+            MavHeader {
+                system_id: 1,
+                component_id: 1,
+                sequence: 0,
+            },
+            &pending,
+            AutopilotKind::Px4,
+            MavType::MAV_TYPE_QUADROTOR,
+            1,
+            &targets(),
+            home(),
+            Duration::from_secs(5),
+            &takeoff_command(),
+        )
+        .await;
+        assert_eq!(reply.status, status::FAILED);
+        assert!(reply.message.contains("rejected"), "{}", reply.message);
+        assert_eq!(seen.lock().unwrap().len(), 1);
     }
 
     #[test]

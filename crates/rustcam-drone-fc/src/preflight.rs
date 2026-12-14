@@ -34,6 +34,8 @@ pub struct PreflightRules {
     pub min_gps_fix: u8,
     /// Minimum battery percentage required for takeoff.
     pub min_battery_pct: f64,
+    /// Whether takeoff requires the vehicle to be armed.
+    pub require_armed_for_takeoff: bool,
     /// Whether camera commands require the vehicle to be armed.
     pub require_armed_for_camera: bool,
     /// Whether gimbal commands require the vehicle to be armed.
@@ -45,6 +47,7 @@ impl Default for PreflightRules {
         PreflightRules {
             min_gps_fix: 2,
             min_battery_pct: 20.0,
+            require_armed_for_takeoff: true,
             require_armed_for_camera: true,
             require_armed_for_gimbal: false,
         }
@@ -72,6 +75,9 @@ pub fn check_command(cmd: MavCmd, ctx: &FlightContext, rules: &PreflightRules) -
                     "battery {:.0}% is below the required {:.0}%",
                     ctx.battery_pct, rules.min_battery_pct
                 ));
+            }
+            if rules.require_armed_for_takeoff && !ctx.armed {
+                return denied("takeoff requires the vehicle to be armed");
             }
             if ctx.in_air {
                 return denied("vehicle is already airborne");
@@ -143,6 +149,7 @@ mod tests {
     #[test]
     fn takeoff_is_accepted_with_gps_lock_and_battery() {
         let ctx = FlightContext {
+            armed: true,
             in_air: false,
             ..grounded()
         };
@@ -196,6 +203,31 @@ mod tests {
             ),
             Verdict::Reject { .. }
         ));
+    }
+
+    /// 飞控不会在未解锁时起飞，模拟器要如实反映。
+    #[test]
+    fn takeoff_requires_the_vehicle_to_be_armed() {
+        assert!(matches!(
+            check_command(
+                MavCmd::MAV_CMD_NAV_TAKEOFF,
+                &grounded(),
+                &PreflightRules::default()
+            ),
+            Verdict::Reject { .. }
+        ));
+        let armed = FlightContext {
+            armed: true,
+            ..grounded()
+        };
+        assert_eq!(
+            check_command(
+                MavCmd::MAV_CMD_NAV_TAKEOFF,
+                &armed,
+                &PreflightRules::default()
+            ),
+            Verdict::Accept
+        );
     }
 
     #[test]

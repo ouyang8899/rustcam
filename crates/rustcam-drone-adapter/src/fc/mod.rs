@@ -574,9 +574,18 @@ impl FlightController {
     pub async fn execute(&self, cmd: proto::Command) -> proto::CommandReply {
         let now = now_ms();
         let timeout_ms = self.settings.heartbeat_timeout.as_millis() as u64;
-        let (autopilot, vehicle_type, online, home_alt) = {
+        let (autopilot, vehicle_type, online, home) = {
             let state = self.shared.lock_state();
-            (state.autopilot, state.vehicle_type, state.is_online(now, timeout_ms), state.home_alt)
+            (
+                state.autopilot,
+                state.vehicle_type,
+                state.is_online(now, timeout_ms),
+                command::Home {
+                    lat: state.home_lat,
+                    lon: state.home_lon,
+                    alt: state.home_alt,
+                },
+            )
         };
         if !online {
             return rejected_reply(&cmd, 503, "flight controller offline (no HEARTBEAT)");
@@ -622,7 +631,7 @@ impl FlightController {
             vehicle_type,
             target_system,
             &targets,
-            home_alt,
+            home,
             self.settings.command_timeout,
             &cmd
         ).await

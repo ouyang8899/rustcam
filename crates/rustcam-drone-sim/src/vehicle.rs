@@ -21,6 +21,7 @@ use crate::dynamics::MotionLimits;
 use crate::profile::Autopilot;
 use crate::SimulatorOptions;
 use rustcam_drone_fc::preflight::{FlightContext, PreflightRules};
+use rustcam_drone_fc::profile::{PX4_MAIN_MODE_MANUAL, PX4_MAIN_MODE_RATTITUDE};
 
 /// Simulation tick period, in seconds.
 pub const TICK_SECS: f64 = 0.1;
@@ -433,7 +434,13 @@ impl Vehicle {
                 None
             }
             MavMessage::SET_MODE(mode) => {
-                self.custom_mode = mode.custom_mode;
+                // PX4 only honours the custom mode when the flag is set.
+                if mode
+                    .base_mode
+                    .contains(MavModeFlag::MAV_MODE_FLAG_CUSTOM_MODE_ENABLED)
+                {
+                    self.custom_mode = mode.custom_mode;
+                }
                 None
             }
             MavMessage::AUTOPILOT_VERSION_REQUEST(_) => {
@@ -499,17 +506,23 @@ impl Vehicle {
                 }
                 MavResult::MAV_RESULT_ACCEPTED
             }
-            MavCmd::MAV_CMD_NAV_TAKEOFF => {
-                let rel = if cmd.param7 > 0.5 {
-                    cmd.param7 as f64
-                } else {
-                    10.0
+            MavCmd::MAV_CMD_NAV_TAKEOFF | MavCmd::MAV_CMD_NAV_VTOL_TAKEOFF => {
+                // PX4 reads param7 as AMSL, ArduPilot as height above home.
+                let rel = match self.autopilot {
+                    Autopilot::Px4 => cmd.param7 as f64 - self.home_alt,
+                    Autopilot::ArduPilot => cmd.param7 as f64,
                 };
+                let rel = if rel > 0.5 { rel } else { 10.0 };
                 self.takeoff_alt = self.home_alt + rel;
-                self.armed = true;
                 self.phase = Phase::Takeoff;
                 match self.autopilot {
-                    Autopilot::Px4 => self.set_px4_mode(4, 2), // AUTO.TAKEOFF
+                    Autopilot::Px4 => {
+                        if command == MavCmd::MAV_CMD_NAV_VTOL_TAKEOFF {
+                            self.set_px4_mode(4, 10); // AUTO.VTOL_TAKEOFF
+                        } else {
+                            self.set_px4_mode(4, 2); // AUTO.TAKEOFF
+                        }
+                    }
                     Autopilot::ArduPilot => self.custom_mode = 4,
                 }
                 MavResult::MAV_RESULT_ACCEPTED
@@ -560,9 +573,26 @@ impl Vehicle {
                 MavResult::MAV_RESULT_ACCEPTED
             }
             MavCmd::MAV_CMD_DO_SET_MODE => {
-                let custom = cmd.param2 as u32;
-                if custom > 0 {
-                    self.custom_mode = custom;
+                match self.autopilot {
+                    // PX4 forwards the COMMAND_LONG parameters into its internal
+                    // command and reads param2 as the main mode byte and param3
+                    // as the sub mode byte; a packed custom mode lands on main
+                    // mode 0 and is refused with "Unsupported main mode".
+                    Autopilot::Px4 => {
+                        let main = cmd.param2 as u32;
+                        if !(PX4_MAIN_MODE_MANUAL..=PX4_MAIN_MODE_RATTITUDE).contains(&main) {
+                            tracing::warn!(main, "Unsupported main mode");
+                            return MavResult::MAV_RESULT_DENIED;
+                        }
+                        self.set_px4_mode(main, cmd.param3 as u32);
+                    }
+                    // ArduPilot reads param2 as the numeric mode.
+                    Autopilot::ArduPilot => {
+                        let custom = cmd.param2 as u32;
+                        if custom > 0 {
+                            self.custom_mode = custom;
+                        }
+                    }
                 }
                 MavResult::MAV_RESULT_ACCEPTED
             }
@@ -798,21 +828,14 @@ mod tests {
     #[test]
     fn commands_update_state_and_ack() {
         let mut v = Vehicle::new(Autopilot::Px4, 31.0, 121.0, DEFAULT_UID, 30.0, MotionLimits::default());
+        // A vehicle has to be armed before it can take off.
+        let (_, arm_result) = v.on_message(arm_command()).unwrap();
+        assert_eq!(arm_result, MavResult::MAV_RESULT_ACCEPTED);
+        // PX4 reads the takeoff altitude as AMSL.
         let (cmd, result) = v
-            .on_message(MavMessage::COMMAND_LONG(
-                ::mavlink::dialects::ardupilotmega::COMMAND_LONG_DATA {
-                    param1: 0.0,
-                    param2: 0.0,
-                    param3: 0.0,
-                    param4: 0.0,
-                    param5: 0.0,
-                    param6: 0.0,
-                    param7: 12.0,
-                    command: MavCmd::MAV_CMD_NAV_TAKEOFF,
-                    target_system: 1,
-                    target_component: 1,
-                    confirmation: 0,
-                },
+            .on_message(command(
+                MavCmd::MAV_CMD_NAV_TAKEOFF,
+                v.home_alt as f32 + 12.0,
             ))
             .unwrap();
         assert_eq!(cmd, MavCmd::MAV_CMD_NAV_TAKEOFF);
@@ -820,6 +843,69 @@ mod tests {
         assert!(v.armed);
         assert_eq!(v.phase, Phase::Takeoff);
         assert!((v.takeoff_alt - (v.home_alt + 12.0)).abs() < 1e-9);
+    }
+
+    /// 未解锁时飞控不会起飞。
+    #[test]
+    fn takeoff_while_disarmed_is_denied() {
+        let mut v = Vehicle::new(
+            Autopilot::Px4,
+            31.0,
+            121.0,
+            DEFAULT_UID,
+            30.0,
+            MotionLimits::default(),
+        );
+        let (_, result) = v
+            .on_message(command(MavCmd::MAV_CMD_NAV_TAKEOFF, 12.0))
+            .unwrap();
+        assert_eq!(result, MavResult::MAV_RESULT_DENIED);
+        assert_eq!(v.phase, Phase::Idle);
+    }
+
+    /// PX4 把 DO_SET_MODE 的 param2 当主模式字节读：打包的 custom_mode
+    /// 落到主模式 0 上，飞控会拒绝这次模式切换。
+    #[test]
+    fn px4_refuses_a_packed_custom_mode_in_do_set_mode() {
+        let mut v = Vehicle::new(
+            Autopilot::Px4,
+            31.0,
+            121.0,
+            DEFAULT_UID,
+            30.0,
+            MotionLimits::default(),
+        );
+        let before = v.custom_mode;
+        let mut msg = command(MavCmd::MAV_CMD_DO_SET_MODE, 0.0);
+        if let MavMessage::COMMAND_LONG(c) = &mut msg {
+            c.param1 = 1.0;
+            c.param2 = 0x0204_0000u32 as f32; // AUTO.TAKEOFF packed the PX4 way
+        }
+        let (_, result) = v.on_message(msg).unwrap();
+        assert_eq!(result, MavResult::MAV_RESULT_DENIED);
+        assert_eq!(v.custom_mode, before);
+    }
+
+    /// SET_MODE 是 PX4 唯一正确解码的模式切换消息。
+    #[test]
+    fn px4_switches_mode_through_set_mode() {
+        let mut v = Vehicle::new(
+            Autopilot::Px4,
+            31.0,
+            121.0,
+            DEFAULT_UID,
+            30.0,
+            MotionLimits::default(),
+        );
+        let custom_mode = 0x0204_0000u32; // AUTO.TAKEOFF
+        v.on_message(MavMessage::SET_MODE(
+            ::mavlink::dialects::ardupilotmega::SET_MODE_DATA {
+                target_system: 1,
+                base_mode: MavModeFlag::MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
+                custom_mode,
+            },
+        ));
+        assert_eq!(v.custom_mode, custom_mode);
     }
 
     fn command(cmd: MavCmd, param7: f32) -> MavMessage {
@@ -836,6 +922,14 @@ mod tests {
             target_component: 1,
             confirmation: 0,
         })
+    }
+
+    fn arm_command() -> MavMessage {
+        let mut msg = command(MavCmd::MAV_CMD_COMPONENT_ARM_DISARM, 0.0);
+        if let MavMessage::COMMAND_LONG(c) = &mut msg {
+            c.param1 = 1.0;
+        }
+        msg
     }
 
     #[test]
