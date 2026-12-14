@@ -15,6 +15,7 @@
 #include "interfaces/IPlugin.h"
 #include <QApplication>
 #include <QCommandLineParser>
+#include <QProcess>
 #include <QTimer>
 #include <QDir>
 #include <QDateTime>
@@ -183,6 +184,35 @@ void App::quit()
 {
     emit aboutToQuit();
     qApp->quit();
+}
+
+void App::restart()
+{
+    m_restartRequested = true;
+    quit();
+}
+
+bool App::restartRequested() const
+{
+    return m_restartRequested;
+}
+
+bool App::spawnReplacementProcess() const
+{
+    const QString program = QCoreApplication::applicationFilePath();
+    if (program.isEmpty()) {
+        LOG_ERROR("App", "Cannot restart: application path is empty");
+        return false;
+    }
+
+    const QStringList args = QCoreApplication::arguments().mid(1);
+    if (!QProcess::startDetached(program, args)) {
+        LOG_ERROR("App", QString("Failed to spawn replacement process: %1").arg(program));
+        return false;
+    }
+
+    LOG_INFO("App", QString("Replacement process started: %1").arg(program));
+    return true;
 }
 
 void App::setApplicationName(const QString& name)

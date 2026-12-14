@@ -24,6 +24,9 @@
 
 #define CFG_SCREENSHOT_PATH      CONFIG_KEY_PREFIX "screenshot/savePath"
 
+#define CFG_VIDEO_RENDER_TYPE    CONFIG_KEY_PREFIX "player/renderType"
+#define CFG_VIDEO_DECODE_TYPE    CONFIG_KEY_PREFIX "player/decodeType"
+
 #define CFG_MAP_LAYERS_JSON      CONFIG_KEY_PREFIX "map/layersJson"
 #define CFG_MAP_WFS_JSON         CONFIG_KEY_PREFIX "map/wfsJson"
 

@@ -15,6 +15,7 @@ set(CORE_LIB_SOURCES
     SessionManager.cpp
     ServerConfig.cpp
     SystemConfig.cpp
+    PlayerEngineConfig.cpp
     ServerApi.cpp
     LoginWindow.cpp
     ServerConfigDialog.cpp
@@ -99,6 +100,7 @@ set(CORE_LIB_HEADERS
     SessionManager.h
     ServerConfig.h
     SystemConfig.h
+    PlayerEngineConfig.h
     ServerApi.h
     LoginWindow.h
     ServerConfigDialog.h
@@ -207,10 +209,6 @@ set(OPENSSL_ROOT "${CMAKE_SOURCE_DIR}/3rd_party")
 set(OPENSSL_INCLUDE_DIR "${OPENSSL_ROOT}/include")
 set(OPENSSL_CRYPTO_LIBRARY "${OPENSSL_ROOT}/lib/libcrypto.lib")
 set(OPENSSL_SSL_LIBRARY "${OPENSSL_ROOT}/lib/libssl.lib")
-
-set(SQLITE3_ROOT "${CMAKE_SOURCE_DIR}/3rd_party")
-set(SQLITE3_INCLUDE_DIR "${SQLITE3_ROOT}/include")
-set(SQLITE3_LIBRARY "${SQLITE3_ROOT}/lib/sqlite3.lib")
 
 set(JSONCPP_ROOT "${CMAKE_SOURCE_DIR}/3rd_party/jsoncpp")
 set(JSONCPP_INCLUDE_DIR "${JSONCPP_ROOT}/include")

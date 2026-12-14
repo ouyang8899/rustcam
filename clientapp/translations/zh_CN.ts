@@ -191,6 +191,46 @@
         <translation>背景透明度:</translation>
     </message>
     <message>
+        <source>Video Engine</source>
+        <translation>视频引擎</translation>
+    </message>
+    <message>
+        <source>Render and Decode</source>
+        <translation>渲染与解析</translation>
+    </message>
+    <message>
+        <source>Render Type:</source>
+        <translation>渲染类型:</translation>
+    </message>
+    <message>
+        <source>Decode Type:</source>
+        <translation>视频流解析类型:</translation>
+    </message>
+    <message>
+        <source>Hint: render and decode settings take effect after restarting the client.</source>
+        <translation>提示: 渲染与解析设置需要重启客户端后生效。</translation>
+    </message>
+    <message>
+        <source>Restart Required</source>
+        <translation>需要重启</translation>
+    </message>
+    <message>
+        <source>Video engine settings saved.</source>
+        <translation>视频引擎设置已保存。</translation>
+    </message>
+    <message>
+        <source>Restart the client to apply the new render and decode settings.</source>
+        <translation>重启客户端后新的渲染与解析设置才会生效。</translation>
+    </message>
+    <message>
+        <source>Restart Now</source>
+        <translation>立即重启</translation>
+    </message>
+    <message>
+        <source>Later</source>
+        <translation>稍后</translation>
+    </message>
+    <message>
         <source>Plugin Order</source>
         <translation>插件显示顺序</translation>
     </message>
@@ -253,6 +293,33 @@
     <message>
         <source>15 12:30</source>
         <translation>15 12:30</translation>
+    </message>
+</context>
+<context>
+    <name>rustcam::PlayerEngine</name>
+    <message>
+        <source>Direct3D (D3D)</source>
+        <translation>D3D (Direct3D)</translation>
+    </message>
+    <message>
+        <source>Vulkan</source>
+        <translation>Vulkan</translation>
+    </message>
+    <message>
+        <source>EGL</source>
+        <translation>EGL</translation>
+    </message>
+    <message>
+        <source>Auto</source>
+        <translation>自动</translation>
+    </message>
+    <message>
+        <source>Software Decode</source>
+        <translation>软件解码</translation>
+    </message>
+    <message>
+        <source>Hardware Decode</source>
+        <translation>硬件解码</translation>
     </message>
 </context>
 <context>

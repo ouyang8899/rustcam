@@ -22,6 +22,17 @@ public:
     void run();
     void quit();
 
+    /// Request a restart of the client. Settings that only take effect at process
+    /// start (player render/decode) need one; the exiting process starts the new one.
+    void restart();
+
+    /// Whether a restart has been requested.
+    bool restartRequested() const;
+
+    /// Spawn the replacement process. Called after the old process wound down,
+    /// so two clients never hold the same server session at the same time.
+    bool spawnReplacementProcess() const;
+
     QString version() const { return "1.0.0"; }
     QString buildNumber() const { return "1"; }
 
@@ -52,6 +63,7 @@ private:
 
     QApplication* m_app = nullptr;
     bool m_initialized = false;
+    bool m_restartRequested = false;
     LoginWindow* m_loginWindow = nullptr;
     MainWindow* m_mainWindow = nullptr;
 };

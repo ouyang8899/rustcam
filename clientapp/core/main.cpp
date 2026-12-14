@@ -9,6 +9,7 @@
 
 #include "App.h"
 #include "Logger.h"
+#include "PlayerEngineConfig.h"
 #include "ThemeStyle.h"
 #include "bridge_player/include/core/app_logger.h"
 #include "bridge_player/include/core/global_context.h"
@@ -22,6 +23,29 @@
 using rustcam::App;
 
 namespace {
+
+// The values used by the settings UI must match the SDK enums; pin them down at compile time.
+static_assert(static_cast<uint16_t>(rustcam::PlayerEngine::RenderTypeD3D) ==
+                  static_cast<uint16_t>(BridgePlayer::VideoRenderType::D3D),
+              "render type D3D must match BridgePlayer::VideoRenderType::D3D");
+static_assert(static_cast<uint16_t>(rustcam::PlayerEngine::RenderTypeVulkan) ==
+                  static_cast<uint16_t>(BridgePlayer::VideoRenderType::VULKAN),
+              "render type VULKAN must match BridgePlayer::VideoRenderType::VULKAN");
+static_assert(static_cast<uint16_t>(rustcam::PlayerEngine::RenderTypeEgl) ==
+                  static_cast<uint16_t>(BridgePlayer::VideoRenderType::EGL),
+              "render type EGL must match BridgePlayer::VideoRenderType::EGL");
+static_assert(static_cast<uint16_t>(rustcam::PlayerEngine::RenderTypeAuto) ==
+                  static_cast<uint16_t>(BridgePlayer::VideoRenderType::AUTO),
+              "render type AUTO must match BridgePlayer::VideoRenderType::AUTO");
+static_assert(static_cast<uint16_t>(rustcam::PlayerEngine::DecodeTypeSoftware) ==
+                  static_cast<uint16_t>(BridgePlayer::VideoDecodeType::SOFTWARE),
+              "decode type SOFTWARE must match BridgePlayer::VideoDecodeType::SOFTWARE");
+static_assert(static_cast<uint16_t>(rustcam::PlayerEngine::DecodeTypeHardware) ==
+                  static_cast<uint16_t>(BridgePlayer::VideoDecodeType::HARDWARE),
+              "decode type HARDWARE must match BridgePlayer::VideoDecodeType::HARDWARE");
+static_assert(static_cast<uint16_t>(rustcam::PlayerEngine::DecodeTypeAuto) ==
+                  static_cast<uint16_t>(BridgePlayer::VideoDecodeType::AUTO),
+              "decode type AUTO must match BridgePlayer::VideoDecodeType::AUTO");
 
 } // namespace
 
@@ -128,7 +152,12 @@ int main(int argc, char* argv[])
     APP_LOG_STREAM(BridgePlayer::LogLevel::DEBUG) << "init bridge player logger!";
     curl_global_init(CURL_GLOBAL_DEFAULT);
     BridgePlayer::GlobalContextConfig::Ptr config = std::make_shared<BridgePlayer::GlobalContextConfig>();;
+    config->video_render_type = rustcam::PlayerEngine::renderType();
+    config->video_decode_type = rustcam::PlayerEngine::decodeType();
     BridgePlayer::GlobalContext::instance().install(config);
+    APP_LOG_STREAM(BridgePlayer::LogLevel::INFO) << "player engine render type: "
+                                                 << config->video_render_type
+                                                 << ", decode type: " << config->video_decode_type;
 
     app.installEventFilter(App::instance());
 
@@ -148,6 +177,12 @@ int main(int argc, char* argv[])
     BridgePlayer::GlobalContext::instance().uninstall();
     curl_global_cleanup();
     BridgePlayer::Logger::instance().shutdown();
+
+    // Start the replacement only after this process wound down, so two clients
+    // never hold the same server session at the same time.
+    if (App::instance()->restartRequested()) {
+        App::instance()->spawnReplacementProcess();
+    }
 
     return ret;
 }

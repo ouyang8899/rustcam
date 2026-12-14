@@ -1,4 +1,6 @@
 #include "SettingsWidget.h"
+#include "core/App.h"
+#include "core/PlayerEngineConfig.h"
 #include "core/SystemConfig.h"
 #include "core/ConfigKeys.h"
 #include "core/PluginManager.h"
@@ -23,6 +25,7 @@
 #include <QJsonObject>
 #include <QJsonParseError>
 #include <QMap>
+#include <QMessageBox>
 #include <QStringList>
 
 namespace rustcam {
@@ -60,6 +63,15 @@ QString describeClientLayers()
     return parts.isEmpty() ? QObject::tr("（尚未配置图层）") : parts.join(QStringLiteral("\n"));
 }
 
+/// Select the item carrying the given value; keep the current one if there is no match.
+void selectByValue(QComboBox* combo, uint16_t value)
+{
+    const int index = combo->findData(static_cast<uint32_t>(value));
+    if (index >= 0) {
+        combo->setCurrentIndex(index);
+    }
+}
+
 } // namespace
 
 SettingsWidget::SettingsWidget(QWidget* parent)
@@ -79,6 +91,8 @@ SettingsWidget::SettingsWidget(QWidget* parent)
     , m_osdFontColorLabel(nullptr)
     , m_osdBgAlphaSpin(nullptr)
     , m_pluginOrderList(nullptr)
+    , m_videoRenderTypeCombo(nullptr)
+    , m_videoDecodeTypeCombo(nullptr)
     , m_screenshotPathEdit(nullptr)
     , m_mapLayersView(nullptr)
     , m_wfsUrlEdit(nullptr)
@@ -95,6 +109,7 @@ SettingsWidget::SettingsWidget(QWidget* parent)
     setupOsdDisplayTab();
     setupOsdStyleTab();
     setupScreenshotTab();
+    setupVideoEngineTab();
     setupPluginTab();
     setupMapTab();
 
@@ -134,6 +149,9 @@ void SettingsWidget::loadSettings() {
     m_osdFontColorLabel->setStyleSheet(QString("background-color: %1;").arg(m_osdFontColor.name()));
 
     m_osdBgAlphaSpin->setValue(cfg->getValue(CFG_OSD_BG_ALPHA, 100));
+
+    selectByValue(m_videoRenderTypeCombo, rustcam::PlayerEngine::renderType());
+    selectByValue(m_videoDecodeTypeCombo, rustcam::PlayerEngine::decodeType());
 
     m_screenshotPathEdit->setText(QDir::toNativeSeparators(SystemConfig::screenshotDirectory()));
 
@@ -305,6 +323,39 @@ void SettingsWidget::setupScreenshotTab() {
     });
 
     m_tabWidget->addTab(tab, tr("Screenshot"));
+}
+
+void SettingsWidget::setupVideoEngineTab() {
+    QWidget* tab = new QWidget(this);
+    QVBoxLayout* layout = new QVBoxLayout(tab);
+
+    QGroupBox* engineGroup = new QGroupBox(tr("Render and Decode"), tab);
+    QFormLayout* engineLayout = new QFormLayout(engineGroup);
+
+    m_videoRenderTypeCombo = new QComboBox(tab);
+    for (const rustcam::PlayerEngine::Option& option : rustcam::PlayerEngine::renderTypeOptions()) {
+        m_videoRenderTypeCombo->addItem(option.label, static_cast<uint32_t>(option.value));
+    }
+    engineLayout->addRow(tr("Render Type:"), m_videoRenderTypeCombo);
+
+    m_videoDecodeTypeCombo = new QComboBox(tab);
+    for (const rustcam::PlayerEngine::Option& option : rustcam::PlayerEngine::decodeTypeOptions()) {
+        m_videoDecodeTypeCombo->addItem(option.label, static_cast<uint32_t>(option.value));
+    }
+    engineLayout->addRow(tr("Decode Type:"), m_videoDecodeTypeCombo);
+
+    layout->addWidget(engineGroup);
+
+    QLabel* hintLabel = new QLabel(tr("Hint: render and decode settings take effect after restarting the client."), tab);
+    hintLabel->setStyleSheet("color: gray; font-size: 11px;");
+    hintLabel->setWordWrap(true);
+    layout->addWidget(hintLabel);
+    layout->addStretch();
+
+    connect(m_videoRenderTypeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &SettingsWidget::onVideoRenderTypeChanged);
+    connect(m_videoDecodeTypeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &SettingsWidget::onVideoDecodeTypeChanged);
+
+    m_tabWidget->addTab(tab, tr("Video Engine"));
 }
 
 void SettingsWidget::setupPluginTab() {
@@ -487,6 +538,47 @@ void SettingsWidget::onOsdFontColorClicked() {
 
 void SettingsWidget::onOsdBgAlphaChanged(int value) {
     SystemConfig::instance()->setValue(CFG_OSD_BG_ALPHA, value);
+}
+
+void SettingsWidget::onVideoRenderTypeChanged(int index) {
+    Q_UNUSED(index);
+
+    const uint16_t value = static_cast<uint16_t>(m_videoRenderTypeCombo->currentData().toUInt());
+    if (value == rustcam::PlayerEngine::renderType()) {
+        return;
+    }
+
+    rustcam::PlayerEngine::setRenderType(value);
+    promptRestart();
+}
+
+void SettingsWidget::onVideoDecodeTypeChanged(int index) {
+    Q_UNUSED(index);
+
+    const uint16_t value = static_cast<uint16_t>(m_videoDecodeTypeCombo->currentData().toUInt());
+    if (value == rustcam::PlayerEngine::decodeType()) {
+        return;
+    }
+
+    rustcam::PlayerEngine::setDecodeType(value);
+    promptRestart();
+}
+
+void SettingsWidget::promptRestart() {
+    QMessageBox box(this);
+    box.setIcon(QMessageBox::Information);
+    box.setWindowTitle(tr("Restart Required"));
+    box.setText(tr("Video engine settings saved."));
+    box.setInformativeText(tr("Restart the client to apply the new render and decode settings."));
+
+    QPushButton* restartBtn = box.addButton(tr("Restart Now"), QMessageBox::AcceptRole);
+    box.addButton(tr("Later"), QMessageBox::RejectRole);
+    box.setDefaultButton(restartBtn);
+    box.exec();
+
+    if (box.clickedButton() == restartBtn) {
+        rustcam::App::instance()->restart();
+    }
 }
 
 }

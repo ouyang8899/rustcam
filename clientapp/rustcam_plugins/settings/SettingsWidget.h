@@ -33,6 +33,8 @@ private slots:
     void onOsdFontSizeChanged(int value);
     void onOsdFontColorClicked();
     void onOsdBgAlphaChanged(int value);
+    void onVideoRenderTypeChanged(int index);
+    void onVideoDecodeTypeChanged(int index);
     void onPluginOrderChanged();
     void onPluginMoveUp();
     void onPluginMoveDown();
@@ -42,9 +44,11 @@ private:
     void setupOsdDisplayTab();
     void setupOsdStyleTab();
     void setupScreenshotTab();
+    void setupVideoEngineTab();
     void setupPluginTab();
     void setupMapTab();
     void refreshPluginList();
+    void promptRestart();
 
     QTabWidget* m_tabWidget;
 
@@ -65,6 +69,9 @@ private:
     QColor m_osdFontColor;
 
     QListWidget* m_pluginOrderList;
+
+    QComboBox* m_videoRenderTypeCombo;
+    QComboBox* m_videoDecodeTypeCombo;
 
     QLineEdit* m_screenshotPathEdit;
 
