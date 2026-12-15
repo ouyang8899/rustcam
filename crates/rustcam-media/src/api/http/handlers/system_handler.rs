@@ -1,15 +1,10 @@
 use std::sync::Arc;
 
-use axum::{extract::State, Extension, Json};
+use axum::{extract::State, Json};
 
 use crate::api::response::ApiResponse;
 use crate::api::state::FullState;
-use crate::auth::middleware::CurrentUser;
-use crate::auth::models::UserInfo;
-use crate::error::{AppError, Result};
-
-/// casbin 对象名：系统配置（含连接串里的密码）。
-const SYSTEM_OBJECT: &str = "system";
+use crate::error::Result;
 
 /// 把连接串里的密码打码：`postgres://user:secret@host/db` → `postgres://user:******@host/db`。
 /// 没有密码（如 `redis://127.0.0.1:6379/`）时原样返回。
@@ -56,31 +51,12 @@ pub async fn get_system_config_handler(
 /// 运行时配置里的连接串明文（需要 system:config 权限）。
 pub async fn get_system_config_secret_handler(
     State(state): State<Arc<FullState>>,
-    Extension(user): Extension<CurrentUser>,
 ) -> Result<Json<ApiResponse<serde_json::Value>>> {
-    require_system_permission(&state, &user.user, "config").await?;
     let config = state.app.registry.infra.config();
     Ok(Json(ApiResponse::success(serde_json::json!({
         "database": { "url": config.database.url },
         "redis": { "url": config.redis.url },
     }))))
-}
-
-/// 校验当前用户是否具备系统配置相关权限。
-async fn require_system_permission(
-    state: &Arc<FullState>,
-    user: &UserInfo,
-    act: &str,
-) -> Result<()> {
-    for role in &user.roles {
-        if state.auth.casbin.enforce(role, SYSTEM_OBJECT, act).await {
-            return Ok(());
-        }
-    }
-    Err(AppError::Forbidden(format!(
-        "权限不足：需要 {}:{}",
-        SYSTEM_OBJECT, act
-    )))
 }
 
 #[cfg(test)]

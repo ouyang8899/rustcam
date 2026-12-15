@@ -1,38 +1,40 @@
-use std::sync::Arc;
+//! Route rules for the vision endpoints.
+//!
+//! Reads require `vision:view`, task submission and deletion require
+//! `vision:manage`.
 
-use axum::{
-    extract::{Request, State},
-    http::{Method, StatusCode},
-    middleware::Next,
-    response::{IntoResponse, Response},
-    Extension, Json,
-};
-use serde_json::json;
+use crate::auth::gate::RouteRule;
 
-use crate::auth::middleware::{AuthState, CurrentUser};
-
-/// Enforces `vision:view` for reads and `vision:manage` for writes.
-pub async fn vision_permission_layer(
-    State(auth): State<Arc<AuthState>>,
-    Extension(user): Extension<CurrentUser>,
-    request: Request,
-    next: Next,
-) -> Response {
-    let act = match *request.method() {
-        Method::GET | Method::HEAD => "view",
-        _ => "manage",
-    };
-    if user.user.is_super {
-        return next.run(request).await;
-    }
-    for role in &user.user.roles {
-        if auth.casbin.enforce(role, "vision", act).await {
-            return next.run(request).await;
-        }
-    }
-    (
-        StatusCode::FORBIDDEN,
-        Json(json!({ "error": "vision permission denied", "required": act })),
-    )
-        .into_response()
-}
+/// Vision routes and the permission each one needs.
+pub const VISION_RULES: &[RouteRule] = &[
+    RouteRule {
+        path: "/api/v1/vision/nodes",
+        method: "GET",
+        permissions: &["vision:view"],
+    },
+    RouteRule {
+        path: "/api/v1/vision/results",
+        method: "GET",
+        permissions: &["vision:view"],
+    },
+    RouteRule {
+        path: "/api/v1/vision/servers/{node_id}/health",
+        method: "GET",
+        permissions: &["vision:view"],
+    },
+    RouteRule {
+        path: "/api/v1/vision/servers/{node_id}/tasks",
+        method: "GET",
+        permissions: &["vision:view"],
+    },
+    RouteRule {
+        path: "/api/v1/vision/servers/{node_id}/tasks",
+        method: "POST",
+        permissions: &["vision:manage"],
+    },
+    RouteRule {
+        path: "/api/v1/vision/servers/{node_id}/tasks/{task_id}",
+        method: "DELETE",
+        permissions: &["vision:manage"],
+    },
+];

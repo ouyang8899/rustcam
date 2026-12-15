@@ -1,4 +1,5 @@
 pub mod handlers;
+pub mod permissions;
 pub mod routes;
 
 use crate::api::state::{AppState, FullState};

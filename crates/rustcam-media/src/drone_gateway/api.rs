@@ -12,6 +12,7 @@ use crate::drone_gateway::client::{
     AdapterDto, AlertDto, AuditDto, CommandDto, CommandRequest, ControlDto, DroneApi,
     DroneApiError, DroneDto, FenceDto, RouteDto, TelemetryDto,
 };
+use crate::drone_gateway::permissions;
 use crate::drone_gateway::ticket::TicketStore;
 use crate::error::AppError;
 use crate::infrastructure::db_repository::DbRepository;
@@ -32,11 +33,12 @@ impl From<DroneApiError> for AppError {
     }
 }
 
-/// 构造 drone REST 路由。
+/// Build the drone REST routes.
 ///
-/// 鉴权由 `route_layer(authorize)` 统一完成（先于请求体解析）：路由到权限点的
-/// 映射见 `permissions::required_permissions`；`Extension` 层在鉴权之后注入，
-/// 因此必须后于 `route_layer` 调用。
+/// Authorization is handled by `auth::gate::guarded` (before the request body
+/// is parsed): the route-to-permission mapping lives in
+/// `permissions::DRONE_RULES`. The `Extension` layers are injected after
+/// authorization, so they must be applied after `route_layer`.
 pub fn router<S>(
     api: Arc<dyn DroneApi>,
     tickets: Arc<TicketStore>,
@@ -46,91 +48,92 @@ pub fn router<S>(
 where
     S: Clone + Send + Sync + 'static,
 {
-    axum::Router::new()
-        .route("/api/v1/drone/ping", get(ping))
-        .route("/api/v1/drone/drones", get(list_drones).post(create_drone))
-        .route(
-            "/api/v1/drone/drones/{drone_tag}",
-            get(get_drone).put(update_drone).delete(delete_drone),
-        )
-        .route(
-            "/api/v1/drone/drones/{drone_tag}/cameras",
-            get(list_drone_cameras).post(add_drone_camera),
-        )
-        .route(
-            "/api/v1/drone/drones/{drone_tag}/cameras/{camera_device_tag}",
-            delete(remove_drone_camera),
-        )
-        .route("/api/v1/drone/devices", get(list_drones))
-        .route("/api/v1/drone/devices/{drone_tag}", get(get_drone))
-        // 机载链路实体（adapter）：配置登记与启停（软删除）。
-        .route(
-            "/api/v1/drone/adapters",
-            get(list_adapters).post(create_adapter),
-        )
-        .route(
-            "/api/v1/drone/adapters/{adapter_id}",
-            get(get_adapter).put(update_adapter).delete(disable_adapter),
-        )
-        .route(
-            "/api/v1/drone/adapters/{adapter_id}/restore",
-            post(restore_adapter),
-        )
-        .route("/api/v1/drone/{drone_tag}/command", post(send_command))
-        .route("/api/v1/drone/{drone_tag}/telemetry", get(get_telemetry))
-        // 规则 §6.12 的路径别名（与上面的简写并存）。
-        .route(
-            "/api/v1/drone/devices/{drone_tag}/telemetry",
-            get(get_telemetry),
-        )
-        .route("/api/v1/drone/commands/{cmd_id}", get(get_command))
-        .route(
-            "/api/v1/drone/{drone_tag}/commands/{cmd_id}",
-            get(get_command),
-        )
-        .route("/api/v1/drone/routes", get(list_routes).post(save_route))
-        .route(
-            "/api/v1/drone/routes/{id}",
-            put(update_route).delete(delete_route),
-        )
-        .route("/api/v1/drone/routes/{id}/execute", post(execute_route))
-        .route("/api/v1/drone/fences", get(list_fences).post(save_fence))
-        .route(
-            "/api/v1/drone/fences/{id}",
-            put(update_fence).delete(delete_fence),
-        )
-        .route("/api/v1/drone/geofences", get(list_fences).post(save_fence))
-        .route(
-            "/api/v1/drone/geofences/{id}",
-            put(update_fence).delete(delete_fence),
-        )
-        .route("/api/v1/drone/alerts", get(list_alerts))
-        .route("/api/v1/drone/audits", get(list_audits))
-        .route("/api/v1/drone/replay", get(get_replay))
-        .route("/api/v1/drone/control/acquire", post(acquire_control))
-        .route("/api/v1/drone/control/preempt", post(preempt_control))
-        .route("/api/v1/drone/control/release", post(release_control))
-        .route("/api/v1/drone/control/renew", post(renew_control))
-        .route(
-            "/api/v1/drone/control/takeover/respond",
-            post(respond_takeover),
-        )
-        .route(
-            "/api/v1/drone/control/force_release",
-            post(force_release_control),
-        )
-        .route(
-            "/api/v1/drone/control/{drone_tag}/{control_type}",
-            get(get_control),
-        )
-        .route("/api/v1/drone/ws-ticket", post(issue_ticket))
-        .route_layer(axum::middleware::from_fn(
-            crate::drone_gateway::auth::authorize,
-        ))
-        .layer(Extension(api))
-        .layer(Extension(tickets))
-        .layer(Extension(casbin))
-        .layer(Extension(db))
+    crate::auth::gate::guarded(
+        casbin.clone(),
+        permissions::DRONE_RULES,
+        axum::Router::new()
+            .route("/api/v1/drone/ping", get(ping))
+            .route("/api/v1/drone/drones", get(list_drones).post(create_drone))
+            .route(
+                "/api/v1/drone/drones/{drone_tag}",
+                get(get_drone).put(update_drone).delete(delete_drone),
+            )
+            .route(
+                "/api/v1/drone/drones/{drone_tag}/cameras",
+                get(list_drone_cameras).post(add_drone_camera),
+            )
+            .route(
+                "/api/v1/drone/drones/{drone_tag}/cameras/{camera_device_tag}",
+                delete(remove_drone_camera),
+            )
+            .route("/api/v1/drone/devices", get(list_drones))
+            .route("/api/v1/drone/devices/{drone_tag}", get(get_drone))
+            // 机载链路实体（adapter）：配置登记与启停（软删除）。
+            .route(
+                "/api/v1/drone/adapters",
+                get(list_adapters).post(create_adapter),
+            )
+            .route(
+                "/api/v1/drone/adapters/{adapter_id}",
+                get(get_adapter).put(update_adapter).delete(disable_adapter),
+            )
+            .route(
+                "/api/v1/drone/adapters/{adapter_id}/restore",
+                post(restore_adapter),
+            )
+            .route("/api/v1/drone/{drone_tag}/command", post(send_command))
+            .route("/api/v1/drone/{drone_tag}/telemetry", get(get_telemetry))
+            // 规则 §6.12 的路径别名（与上面的简写并存）。
+            .route(
+                "/api/v1/drone/devices/{drone_tag}/telemetry",
+                get(get_telemetry),
+            )
+            .route("/api/v1/drone/commands/{cmd_id}", get(get_command))
+            .route(
+                "/api/v1/drone/{drone_tag}/commands/{cmd_id}",
+                get(get_command),
+            )
+            .route("/api/v1/drone/routes", get(list_routes).post(save_route))
+            .route(
+                "/api/v1/drone/routes/{id}",
+                put(update_route).delete(delete_route),
+            )
+            .route("/api/v1/drone/routes/{id}/execute", post(execute_route))
+            .route("/api/v1/drone/fences", get(list_fences).post(save_fence))
+            .route(
+                "/api/v1/drone/fences/{id}",
+                put(update_fence).delete(delete_fence),
+            )
+            .route("/api/v1/drone/geofences", get(list_fences).post(save_fence))
+            .route(
+                "/api/v1/drone/geofences/{id}",
+                put(update_fence).delete(delete_fence),
+            )
+            .route("/api/v1/drone/alerts", get(list_alerts))
+            .route("/api/v1/drone/audits", get(list_audits))
+            .route("/api/v1/drone/replay", get(get_replay))
+            .route("/api/v1/drone/control/acquire", post(acquire_control))
+            .route("/api/v1/drone/control/preempt", post(preempt_control))
+            .route("/api/v1/drone/control/release", post(release_control))
+            .route("/api/v1/drone/control/renew", post(renew_control))
+            .route(
+                "/api/v1/drone/control/takeover/respond",
+                post(respond_takeover),
+            )
+            .route(
+                "/api/v1/drone/control/force_release",
+                post(force_release_control),
+            )
+            .route(
+                "/api/v1/drone/control/{drone_tag}/{control_type}",
+                get(get_control),
+            )
+            .route("/api/v1/drone/ws-ticket", post(issue_ticket))
+            .layer(Extension(api))
+            .layer(Extension(tickets))
+            .layer(Extension(casbin))
+            .layer(Extension(db)),
+    )
 }
 
 fn ok<T: Serialize>(data: T) -> Json<ApiResponse<T>> {
@@ -865,11 +868,6 @@ async fn issue_ticket(
     user: DroneUser,
 ) -> ApiResult<TicketResponse> {
     let scope = ws_scope(&casbin, &user.0).await;
-    if scope.is_empty() {
-        return Err(AppError::Forbidden(
-            "权限不足：需要 drone:view 或 drone:telemetry:read".to_string(),
-        ));
-    }
     let ticket = tickets.issue(scope.iter().map(|s| s.to_string()).collect());
     Ok(ok(TicketResponse {
         ticket,

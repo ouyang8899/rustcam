@@ -6,6 +6,7 @@ use casbin::{CoreApi, DefaultModel, Enforcer, MgmtApi, NullAdapter};
 use tokio::sync::RwLock;
 
 use super::errors::{AuthError, Result};
+use super::permissions::parse_permission;
 use super::repository::RoleRepository;
 
 const DEFAULT_MODEL_PATH: &str = "casbin_model.conf";
@@ -68,7 +69,7 @@ impl CasbinManager {
         let mut policies: Vec<Vec<String>> = Vec::with_capacity(role_permissions.len());
         for (role, permission) in role_permissions {
             let (obj, act) = parse_permission(&permission)?;
-            policies.push(vec![role, obj, act]);
+            policies.push(vec![role, obj.to_string(), act.to_string()]);
         }
 
         let grouping: Vec<Vec<String>> = inheritance
@@ -125,40 +126,6 @@ async fn build_enforcer(
     }
 
     Ok(enforcer)
-}
-
-/// 数据库中的权限名约定为 `obj:act`；没有冒号时视为任意对象的动作。
-///
-/// 非法权限名（空、含空白、对象或动作为空）会让整次重载失败，
-/// 避免拼写错误被静默忽略后权限被悄悄放大或缩小。
-pub(crate) fn parse_permission(name: &str) -> Result<(String, String)> {
-    let trimmed = name.trim();
-
-    if trimmed.is_empty() {
-        return Err(AuthError::BadRequest(
-            "Permission name is empty".to_string(),
-        ));
-    }
-
-    if trimmed.chars().any(|c| c.is_whitespace()) {
-        return Err(AuthError::BadRequest(format!(
-            "Permission name contains whitespace: {}",
-            name
-        )));
-    }
-
-    match trimmed.split_once(':') {
-        Some((obj, act)) => {
-            if obj.is_empty() || act.is_empty() {
-                return Err(AuthError::BadRequest(format!(
-                    "Permission name must be in `obj:act` form: {}",
-                    name
-                )));
-            }
-            Ok((obj.to_string(), act.to_string()))
-        }
-        None => Ok(("*".to_string(), trimmed.to_string())),
-    }
 }
 
 /// 校验角色继承关系是否成环；成环时返回错误。
@@ -235,6 +202,7 @@ fn find_cycle<'a>(
 mod tests {
     use super::*;
     use crate::auth::models::{Permission, Role};
+    use crate::auth::permissions::parse_permission;
     use crate::auth::repository::{InMemoryAuthRepository, PermissionRepository};
 
     fn model_path() -> String {
@@ -373,14 +341,8 @@ mod tests {
 
     #[test]
     fn permission_name_is_split_into_object_and_action() {
-        assert_eq!(
-            parse_permission("device:read").unwrap(),
-            ("device".to_string(), "read".to_string())
-        );
-        assert_eq!(
-            parse_permission("read").unwrap(),
-            ("*".to_string(), "read".to_string())
-        );
+        assert_eq!(parse_permission("device:read").unwrap(), ("device", "read"));
+        assert_eq!(parse_permission("read").unwrap(), ("*", "read"));
         assert!(parse_permission("").is_err());
         assert!(parse_permission("bad name").is_err());
         assert!(parse_permission("device:").is_err());

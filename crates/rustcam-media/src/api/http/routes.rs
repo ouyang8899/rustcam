@@ -345,26 +345,6 @@ fn protected_routes(
             "/api/v1/layouts/{id}/default",
             put(layout_handler::set_default_layout_handler),
         )
-        .route(
-            "/api/v1/tour-schemes",
-            get(tour_handler::list_tour_schemes_handler),
-        )
-        .route(
-            "/api/v1/tour-schemes",
-            post(tour_handler::create_tour_scheme_handler),
-        )
-        .route(
-            "/api/v1/tour-schemes/{id}",
-            get(tour_handler::get_tour_scheme_handler),
-        )
-        .route(
-            "/api/v1/tour-schemes/{id}",
-            put(tour_handler::update_tour_scheme_handler),
-        )
-        .route(
-            "/api/v1/tour-schemes/{id}",
-            delete(tour_handler::delete_tour_scheme_handler),
-        )
         .route("/api/v1/regions", get(region_handler::list_regions_handler))
         .route(
             "/api/v1/regions/tree",
@@ -413,65 +393,7 @@ fn protected_routes(
             "/api/v1/system/config",
             get(system_handler::get_system_config_handler),
         )
-        .route(
-            "/api/v1/system/config/secret",
-            get(system_handler::get_system_config_secret_handler),
-        )
         .route("/api/v1/auth/me", get(crate::auth::handlers::me))
-        .route("/api/v1/users", get(crate::auth::handlers::list_users))
-        .route("/api/v1/users", post(crate::auth::handlers::create_user))
-        .route("/api/v1/users/{id}", get(crate::auth::handlers::get_user))
-        .route(
-            "/api/v1/users/{id}",
-            put(crate::auth::handlers::update_user),
-        )
-        .route(
-            "/api/v1/users/{id}",
-            delete(crate::auth::handlers::delete_user),
-        )
-        .route(
-            "/api/v1/users/{id}/roles",
-            put(crate::auth::handlers::assign_user_roles),
-        )
-        .route(
-            "/api/v1/users/{id}/super",
-            put(crate::auth::handlers::set_user_super),
-        )
-        .route("/api/v1/roles", get(crate::auth::handlers::list_roles))
-        .route("/api/v1/roles", post(crate::auth::handlers::create_role))
-        .route("/api/v1/roles/{id}", get(crate::auth::handlers::get_role))
-        .route(
-            "/api/v1/roles/{id}",
-            put(crate::auth::handlers::update_role),
-        )
-        .route(
-            "/api/v1/roles/{id}",
-            delete(crate::auth::handlers::delete_role),
-        )
-        .route(
-            "/api/v1/roles/{id}/permissions",
-            put(crate::auth::handlers::set_role_permissions),
-        )
-        .route(
-            "/api/v1/roles/{id}/parents",
-            put(crate::auth::handlers::set_role_parents),
-        )
-        .route(
-            "/api/v1/permissions",
-            get(crate::auth::handlers::list_permissions),
-        )
-        .route(
-            "/api/v1/permissions",
-            post(crate::auth::handlers::create_permission),
-        )
-        .route(
-            "/api/v1/permissions/{id}",
-            put(crate::auth::handlers::update_permission),
-        )
-        .route(
-            "/api/v1/permissions/{id}",
-            delete(crate::auth::handlers::delete_permission),
-        )
         .route("/api/v1/auth/logout", post(crate::auth::handlers::logout))
         .route(
             "/api/v1/auth/sessions",
@@ -489,34 +411,8 @@ fn protected_routes(
             "/api/v1/ws/ticket",
             post(crate::api::websocket::issue_ws_ticket),
         )
-        .merge(
-            Router::new()
-                .route(
-                    "/api/v1/vision/nodes",
-                    get(crate::vision::api::list_nodes_handler),
-                )
-                .route(
-                    "/api/v1/vision/results",
-                    get(crate::vision::api::list_results_handler),
-                )
-                .route(
-                    "/api/v1/vision/servers/{node_id}/health",
-                    get(crate::vision::gateway::health_handler),
-                )
-                .route(
-                    "/api/v1/vision/servers/{node_id}/tasks",
-                    get(crate::vision::gateway::list_tasks_handler)
-                        .post(crate::vision::gateway::create_task_handler),
-                )
-                .route(
-                    "/api/v1/vision/servers/{node_id}/tasks/{task_id}",
-                    delete(crate::vision::gateway::delete_task_handler),
-                )
-                .route_layer(axum::middleware::from_fn_with_state(
-                    Arc::new(state.auth.clone()),
-                    crate::vision::permissions::vision_permission_layer,
-                )),
-        )
+        .merge(permission_routes(&state))
+        .merge(vision_routes(&state))
         // drone 网关路由：必须在本 router 的 route_layer(jwt_auth_layer) 之前 merge，
         // 否则会绕过 JWT 鉴权。
         .merge(crate::drone_gateway::api::router(
@@ -536,6 +432,139 @@ fn protected_routes(
         .layer(axum::Extension(ws_tickets))
         .layer(axum::Extension(state.app.vision.clone()))
         .with_state(state)
+}
+
+/// The vision routes, guarded by the vision permission table.
+fn vision_routes(state: &Arc<FullState>) -> Router<Arc<FullState>> {
+    crate::auth::gate::guarded(
+        state.auth.casbin.clone(),
+        crate::vision::permissions::VISION_RULES,
+        Router::new()
+            .route(
+                "/api/v1/vision/nodes",
+                get(crate::vision::api::list_nodes_handler),
+            )
+            .route(
+                "/api/v1/vision/results",
+                get(crate::vision::api::list_results_handler),
+            )
+            .route(
+                "/api/v1/vision/servers/{node_id}/health",
+                get(crate::vision::gateway::health_handler),
+            )
+            .route(
+                "/api/v1/vision/servers/{node_id}/tasks",
+                get(crate::vision::gateway::list_tasks_handler)
+                    .post(crate::vision::gateway::create_task_handler),
+            )
+            .route(
+                "/api/v1/vision/servers/{node_id}/tasks/{task_id}",
+                delete(crate::vision::gateway::delete_task_handler),
+            ),
+    )
+}
+
+/// The routes that carry a permission rule, each group guarded by its own gate.
+fn permission_routes(state: &Arc<FullState>) -> Router<Arc<FullState>> {
+    let casbin = state.auth.casbin.clone();
+
+    crate::auth::gate::guarded(
+        casbin.clone(),
+        crate::api::http::permissions::USER_RULES,
+        Router::new()
+            .route("/api/v1/users", get(crate::auth::handlers::list_users))
+            .route("/api/v1/users", post(crate::auth::handlers::create_user))
+            .route("/api/v1/users/{id}", get(crate::auth::handlers::get_user))
+            .route(
+                "/api/v1/users/{id}",
+                put(crate::auth::handlers::update_user),
+            )
+            .route(
+                "/api/v1/users/{id}",
+                delete(crate::auth::handlers::delete_user),
+            )
+            .route(
+                "/api/v1/users/{id}/roles",
+                put(crate::auth::handlers::assign_user_roles),
+            )
+            .route(
+                "/api/v1/users/{id}/super",
+                put(crate::auth::handlers::set_user_super),
+            ),
+    )
+    .merge(crate::auth::gate::guarded(
+        casbin.clone(),
+        crate::api::http::permissions::ROLE_RULES,
+        Router::new()
+            .route("/api/v1/roles", get(crate::auth::handlers::list_roles))
+            .route("/api/v1/roles", post(crate::auth::handlers::create_role))
+            .route("/api/v1/roles/{id}", get(crate::auth::handlers::get_role))
+            .route(
+                "/api/v1/roles/{id}",
+                put(crate::auth::handlers::update_role),
+            )
+            .route(
+                "/api/v1/roles/{id}",
+                delete(crate::auth::handlers::delete_role),
+            )
+            .route(
+                "/api/v1/roles/{id}/permissions",
+                put(crate::auth::handlers::set_role_permissions),
+            )
+            .route(
+                "/api/v1/roles/{id}/parents",
+                put(crate::auth::handlers::set_role_parents),
+            )
+            .route(
+                "/api/v1/permissions",
+                get(crate::auth::handlers::list_permissions),
+            )
+            .route(
+                "/api/v1/permissions",
+                post(crate::auth::handlers::create_permission),
+            )
+            .route(
+                "/api/v1/permissions/{id}",
+                put(crate::auth::handlers::update_permission),
+            )
+            .route(
+                "/api/v1/permissions/{id}",
+                delete(crate::auth::handlers::delete_permission),
+            ),
+    ))
+    .merge(crate::auth::gate::guarded(
+        casbin.clone(),
+        crate::api::http::permissions::TOUR_RULES,
+        Router::new()
+            .route(
+                "/api/v1/tour-schemes",
+                get(tour_handler::list_tour_schemes_handler),
+            )
+            .route(
+                "/api/v1/tour-schemes",
+                post(tour_handler::create_tour_scheme_handler),
+            )
+            .route(
+                "/api/v1/tour-schemes/{id}",
+                get(tour_handler::get_tour_scheme_handler),
+            )
+            .route(
+                "/api/v1/tour-schemes/{id}",
+                put(tour_handler::update_tour_scheme_handler),
+            )
+            .route(
+                "/api/v1/tour-schemes/{id}",
+                delete(tour_handler::delete_tour_scheme_handler),
+            ),
+    ))
+    .merge(crate::auth::gate::guarded(
+        casbin,
+        crate::api::http::permissions::SYSTEM_RULES,
+        Router::new().route(
+            "/api/v1/system/config/secret",
+            get(system_handler::get_system_config_secret_handler),
+        ),
+    ))
 }
 
 fn public_routes(

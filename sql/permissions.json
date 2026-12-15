@@ -1,0 +1,208 @@
+{
+  "grants": [
+    {
+      "permission": "user:read",
+      "role": "Admin"
+    },
+    {
+      "permission": "user:write",
+      "role": "Admin"
+    },
+    {
+      "permission": "role:manage",
+      "role": "Admin"
+    },
+    {
+      "permission": "tour:view",
+      "role": "Admin"
+    },
+    {
+      "permission": "tour:manage",
+      "role": "Admin"
+    },
+    {
+      "permission": "vision:view",
+      "role": "Admin"
+    },
+    {
+      "permission": "vision:manage",
+      "role": "Admin"
+    },
+    {
+      "permission": "system:config",
+      "role": "Admin"
+    },
+    {
+      "permission": "drone:view",
+      "role": "Admin"
+    },
+    {
+      "permission": "drone:telemetry:read",
+      "role": "Admin"
+    },
+    {
+      "permission": "drone:control:acquire",
+      "role": "Admin"
+    },
+    {
+      "permission": "drone:control:preempt",
+      "role": "Admin"
+    },
+    {
+      "permission": "drone:control:release",
+      "role": "Admin"
+    },
+    {
+      "permission": "drone:control:force_release",
+      "role": "Admin"
+    },
+    {
+      "permission": "drone:control:takeover",
+      "role": "Admin"
+    },
+    {
+      "permission": "drone:command:send",
+      "role": "Admin"
+    },
+    {
+      "permission": "drone:manage",
+      "role": "Admin"
+    },
+    {
+      "permission": "user:read",
+      "role": "Operator"
+    },
+    {
+      "permission": "tour:view",
+      "role": "Operator"
+    },
+    {
+      "permission": "tour:manage",
+      "role": "Operator"
+    },
+    {
+      "permission": "vision:view",
+      "role": "Operator"
+    },
+    {
+      "permission": "vision:manage",
+      "role": "Operator"
+    },
+    {
+      "permission": "system:config",
+      "role": "Operator"
+    },
+    {
+      "permission": "tour:view",
+      "role": "Viewer"
+    },
+    {
+      "permission": "vision:view",
+      "role": "Viewer"
+    }
+  ],
+  "permissions": [
+    {
+      "act": "read",
+      "description": "查看用户与角色",
+      "name": "user:read",
+      "object": "user"
+    },
+    {
+      "act": "write",
+      "description": "创建、修改、删除用户并分配角色",
+      "name": "user:write",
+      "object": "user"
+    },
+    {
+      "act": "manage",
+      "description": "管理角色、角色继承与权限点",
+      "name": "role:manage",
+      "object": "role"
+    },
+    {
+      "act": "view",
+      "description": "查看视频轮询方案",
+      "name": "tour:view",
+      "object": "tour"
+    },
+    {
+      "act": "manage",
+      "description": "管理视频轮询方案",
+      "name": "tour:manage",
+      "object": "tour"
+    },
+    {
+      "act": "view",
+      "description": "查看视觉检测节点与分析结果",
+      "name": "vision:view",
+      "object": "vision"
+    },
+    {
+      "act": "manage",
+      "description": "提交与删除视觉检测任务",
+      "name": "vision:manage",
+      "object": "vision"
+    },
+    {
+      "act": "config",
+      "description": "查看系统运行时配置（含连接串密码明文）",
+      "name": "system:config",
+      "object": "system"
+    },
+    {
+      "act": "view",
+      "description": "查看无人机",
+      "name": "drone:view",
+      "object": "drone"
+    },
+    {
+      "act": "telemetry:read",
+      "description": "读取遥测",
+      "name": "drone:telemetry:read",
+      "object": "drone"
+    },
+    {
+      "act": "control:acquire",
+      "description": "获取控制权",
+      "name": "drone:control:acquire",
+      "object": "drone"
+    },
+    {
+      "act": "control:preempt",
+      "description": "抢占控制权",
+      "name": "drone:control:preempt",
+      "object": "drone"
+    },
+    {
+      "act": "control:release",
+      "description": "释放控制权",
+      "name": "drone:control:release",
+      "object": "drone"
+    },
+    {
+      "act": "control:force_release",
+      "description": "强制释放控制权",
+      "name": "drone:control:force_release",
+      "object": "drone"
+    },
+    {
+      "act": "control:takeover",
+      "description": "应答控制权交接请求",
+      "name": "drone:control:takeover",
+      "object": "drone"
+    },
+    {
+      "act": "command:send",
+      "description": "下发指令",
+      "name": "drone:command:send",
+      "object": "drone"
+    },
+    {
+      "act": "manage",
+      "description": "管理无人机档案、航线与围栏",
+      "name": "drone:manage",
+      "object": "drone"
+    }
+  ]
+}

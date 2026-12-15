@@ -430,6 +430,36 @@ async fn drone_api_allows_operator_with_control_acquire() {
 }
 
 #[tokio::test]
+async fn replay_requires_the_telemetry_permission() {
+    let casbin = casbin_with("Viewer", &["drone:view"]).await;
+    let app = guarded_router(casbin.clone()).route_layer(axum::middleware::from_fn_with_state(
+        auth_state(casbin).await,
+        jwt_auth_layer,
+    ));
+
+    let status = call_get(
+        app.clone(),
+        "/api/v1/drone/replay?drone_tag=drone-a",
+        Some(&token_for("Viewer")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let casbin = casbin_with("Operator", &["drone:telemetry:read"]).await;
+    let app = guarded_router(casbin.clone()).route_layer(axum::middleware::from_fn_with_state(
+        auth_state(casbin).await,
+        jwt_auth_layer,
+    ));
+    let status = call_get(
+        app,
+        "/api/v1/drone/replay?drone_tag=drone-a",
+        Some(&token_for("Operator")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
 async fn drone_api_rejects_fence_management_without_manage_permission() {
     let casbin = casbin_with("Operator", &["drone:view"]).await;
     let app = guarded_router(casbin.clone()).route_layer(axum::middleware::from_fn_with_state(

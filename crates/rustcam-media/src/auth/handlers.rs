@@ -39,29 +39,6 @@ impl PageQuery {
     }
 }
 
-/// 校验当前用户是否具备指定权限；任一角色命中即放行。
-///
-/// 超级用户自动拥有全部权限，不再逐条查 casbin。
-async fn require_permission(
-    state: &Arc<FullState>,
-    current_user: &CurrentUser,
-    obj: &str,
-    act: &str,
-) -> AppResult<()> {
-    if is_super_admin(&current_user.user) {
-        return Ok(());
-    }
-    for role in &current_user.user.roles {
-        if state.auth.casbin.enforce(role, obj, act).await {
-            return Ok(());
-        }
-    }
-    Err(AppError::Forbidden(format!(
-        "Permission denied: {}:{}",
-        obj, act
-    )))
-}
-
 /// 超级管理员判定：以数据库里的超级用户标志为准（随令牌下发，标志变更后需重新登录）。
 fn is_super_admin(user: &UserInfo) -> bool {
     user.is_super
@@ -252,11 +229,8 @@ pub async fn me(Extension(current_user): Extension<CurrentUser>) -> Json<ApiResp
 
 pub async fn list_users(
     State(state): State<Arc<FullState>>,
-    Extension(current_user): Extension<CurrentUser>,
     Query(q): Query<PageQuery>,
 ) -> AppResult<Json<ApiResponse<PaginatedResponse<UserWithRoles>>>> {
-    require_permission(&state, &current_user, "user", "read").await?;
-
     let total = UserRepository::count(&*state.auth.repo)
         .await
         .map_err(|e| AppError::Auth(e.to_string()))?;
@@ -294,11 +268,8 @@ pub async fn list_users(
 
 pub async fn create_user(
     State(state): State<Arc<FullState>>,
-    Extension(current_user): Extension<CurrentUser>,
     Json(req): Json<CreateUserRequest>,
 ) -> AppResult<Json<ApiResponse<User>>> {
-    require_permission(&state, &current_user, "user", "write").await?;
-
     if UserRepository::find_by_username(&*state.auth.repo, &req.username)
         .await
         .map_err(|e| AppError::Auth(e.to_string()))?
@@ -336,10 +307,7 @@ pub async fn create_user(
 pub async fn get_user(
     State(state): State<Arc<FullState>>,
     Path(user_id): Path<Uuid>,
-    Extension(current_user): Extension<CurrentUser>,
 ) -> AppResult<Json<ApiResponse<UserWithRoles>>> {
-    require_permission(&state, &current_user, "user", "read").await?;
-
     let user = UserRepository::find_by_id(&*state.auth.repo, user_id)
         .await
         .map_err(|e| AppError::Auth(e.to_string()))?
@@ -365,11 +333,8 @@ pub async fn get_user(
 pub async fn update_user(
     State(state): State<Arc<FullState>>,
     Path(user_id): Path<Uuid>,
-    Extension(current_user): Extension<CurrentUser>,
     Json(req): Json<UpdateUserRequest>,
 ) -> AppResult<Json<ApiResponse<User>>> {
-    require_permission(&state, &current_user, "user", "write").await?;
-
     let mut user = UserRepository::find_by_id(&*state.auth.repo, user_id)
         .await
         .map_err(|e| AppError::Auth(e.to_string()))?
@@ -413,10 +378,7 @@ pub async fn update_user(
 pub async fn delete_user(
     State(state): State<Arc<FullState>>,
     Path(user_id): Path<Uuid>,
-    Extension(current_user): Extension<CurrentUser>,
 ) -> AppResult<Json<ApiResponse<()>>> {
-    require_permission(&state, &current_user, "user", "write").await?;
-
     UserRepository::delete(&*state.auth.repo, user_id)
         .await
         .map_err(|e| AppError::Auth(e.to_string()))?;
@@ -427,11 +389,8 @@ pub async fn delete_user(
 pub async fn assign_user_roles(
     State(state): State<Arc<FullState>>,
     Path(user_id): Path<Uuid>,
-    Extension(current_user): Extension<CurrentUser>,
     Json(req): Json<AssignRolesRequest>,
 ) -> AppResult<Json<ApiResponse<Vec<String>>>> {
-    require_permission(&state, &current_user, "user", "write").await?;
-
     for role_id in &req.role_ids {
         if RoleRepository::find_by_id(&*state.auth.repo, *role_id)
             .await
@@ -455,10 +414,7 @@ pub async fn assign_user_roles(
 
 pub async fn list_roles(
     State(state): State<Arc<FullState>>,
-    Extension(current_user): Extension<CurrentUser>,
 ) -> AppResult<Json<ApiResponse<Vec<Role>>>> {
-    require_permission(&state, &current_user, "role", "manage").await?;
-
     let roles = RoleRepository::list(&*state.auth.repo)
         .await
         .map_err(|e| AppError::Auth(e.to_string()))?;
@@ -469,10 +425,7 @@ pub async fn list_roles(
 pub async fn get_role(
     State(state): State<Arc<FullState>>,
     Path(role_id): Path<Uuid>,
-    Extension(current_user): Extension<CurrentUser>,
 ) -> AppResult<Json<ApiResponse<RoleDetail>>> {
-    require_permission(&state, &current_user, "role", "manage").await?;
-
     let role = RoleRepository::find_by_id(&*state.auth.repo, role_id)
         .await
         .map_err(|e| AppError::Auth(e.to_string()))?
@@ -495,11 +448,8 @@ pub async fn get_role(
 
 pub async fn create_role(
     State(state): State<Arc<FullState>>,
-    Extension(current_user): Extension<CurrentUser>,
     Json(req): Json<CreateRoleRequest>,
 ) -> AppResult<Json<ApiResponse<Role>>> {
-    require_permission(&state, &current_user, "role", "manage").await?;
-
     let name = req.name.trim().to_string();
     if name.is_empty() {
         return Err(AppError::BadRequest("Role name is empty".to_string()));
@@ -533,11 +483,8 @@ pub async fn create_role(
 pub async fn update_role(
     State(state): State<Arc<FullState>>,
     Path(role_id): Path<Uuid>,
-    Extension(current_user): Extension<CurrentUser>,
     Json(req): Json<UpdateRoleRequest>,
 ) -> AppResult<Json<ApiResponse<Role>>> {
-    require_permission(&state, &current_user, "role", "manage").await?;
-
     let mut role = RoleRepository::find_by_id(&*state.auth.repo, role_id)
         .await
         .map_err(|e| AppError::Auth(e.to_string()))?
@@ -577,10 +524,7 @@ pub async fn update_role(
 pub async fn delete_role(
     State(state): State<Arc<FullState>>,
     Path(role_id): Path<Uuid>,
-    Extension(current_user): Extension<CurrentUser>,
 ) -> AppResult<Json<ApiResponse<()>>> {
-    require_permission(&state, &current_user, "role", "manage").await?;
-
     let role = RoleRepository::find_by_id(&*state.auth.repo, role_id)
         .await
         .map_err(|e| AppError::Auth(e.to_string()))?
@@ -604,11 +548,8 @@ pub async fn delete_role(
 pub async fn set_role_permissions(
     State(state): State<Arc<FullState>>,
     Path(role_id): Path<Uuid>,
-    Extension(current_user): Extension<CurrentUser>,
     Json(req): Json<SetPermissionsRequest>,
 ) -> AppResult<Json<ApiResponse<()>>> {
-    require_permission(&state, &current_user, "role", "manage").await?;
-
     if RoleRepository::find_by_id(&*state.auth.repo, role_id)
         .await
         .map_err(|e| AppError::Auth(e.to_string()))?
@@ -643,11 +584,8 @@ pub async fn set_role_permissions(
 pub async fn set_role_parents(
     State(state): State<Arc<FullState>>,
     Path(role_id): Path<Uuid>,
-    Extension(current_user): Extension<CurrentUser>,
     Json(req): Json<SetRoleParentsRequest>,
 ) -> AppResult<Json<ApiResponse<Vec<Role>>>> {
-    require_permission(&state, &current_user, "role", "manage").await?;
-
     let role = RoleRepository::find_by_id(&*state.auth.repo, role_id)
         .await
         .map_err(|e| AppError::Auth(e.to_string()))?
@@ -698,11 +636,8 @@ pub async fn set_role_parents(
 
 pub async fn list_permissions(
     State(state): State<Arc<FullState>>,
-    Extension(current_user): Extension<CurrentUser>,
     Query(q): Query<PageQuery>,
 ) -> AppResult<Json<ApiResponse<PaginatedResponse<Permission>>>> {
-    require_permission(&state, &current_user, "role", "manage").await?;
-
     let total = PermissionRepository::count(&*state.auth.repo)
         .await
         .map_err(|e| AppError::Auth(e.to_string()))?;
@@ -722,13 +657,10 @@ pub async fn list_permissions(
 
 pub async fn create_permission(
     State(state): State<Arc<FullState>>,
-    Extension(current_user): Extension<CurrentUser>,
     Json(req): Json<CreatePermissionRequest>,
 ) -> AppResult<Json<ApiResponse<Permission>>> {
-    require_permission(&state, &current_user, "role", "manage").await?;
-
     let name = req.name.trim().to_string();
-    crate::auth::casbin::parse_permission(&name)
+    crate::auth::permissions::parse_permission(&name)
         .map_err(|e| AppError::BadRequest(e.to_string()))?;
 
     if PermissionRepository::find_by_name(&*state.auth.repo, &name)
@@ -755,11 +687,8 @@ pub async fn create_permission(
 pub async fn update_permission(
     State(state): State<Arc<FullState>>,
     Path(permission_id): Path<Uuid>,
-    Extension(current_user): Extension<CurrentUser>,
     Json(req): Json<UpdatePermissionRequest>,
 ) -> AppResult<Json<ApiResponse<Permission>>> {
-    require_permission(&state, &current_user, "role", "manage").await?;
-
     let mut permission = PermissionRepository::find_by_id(&*state.auth.repo, permission_id)
         .await
         .map_err(|e| AppError::Auth(e.to_string()))?
@@ -767,7 +696,7 @@ pub async fn update_permission(
 
     if let Some(name) = req.name {
         let name = name.trim().to_string();
-        crate::auth::casbin::parse_permission(&name)
+        crate::auth::permissions::parse_permission(&name)
             .map_err(|e| AppError::BadRequest(e.to_string()))?;
         if let Some(existing) = PermissionRepository::find_by_name(&*state.auth.repo, &name)
             .await
@@ -798,10 +727,7 @@ pub async fn update_permission(
 pub async fn delete_permission(
     State(state): State<Arc<FullState>>,
     Path(permission_id): Path<Uuid>,
-    Extension(current_user): Extension<CurrentUser>,
 ) -> AppResult<Json<ApiResponse<()>>> {
-    require_permission(&state, &current_user, "role", "manage").await?;
-
     PermissionRepository::delete(&*state.auth.repo, permission_id)
         .await
         .map_err(|e| AppError::Auth(e.to_string()))?;
@@ -923,8 +849,6 @@ pub async fn set_user_super(
             "仅超级用户可修改超级用户标志".to_string(),
         ));
     }
-    require_permission(&state, &current_user, "user", "write").await?;
-
     if user_id == current_user.user.id {
         return Err(AppError::BadRequest(
             "不能修改自己的超级用户标志".to_string(),

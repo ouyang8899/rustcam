@@ -466,7 +466,7 @@ PTZ 请求体：
 | DELETE | `/api/v1/tour-schemes/{id}` | 删除轮询方案 | 🔒 |
 
 全部接口校验 `tour:view` / `tour:manage` 权限点（对象 `tour`），权限不足返回 403。
-数据落库表 `video_tour_schemes`（`sql/migrate_video_tour.sql`），权限点由 `sql/migrate_tour_permissions.py` 播种。
+数据落库表 `video_tour_schemes`（`sql/migrate_video_tour.sql`），权限点由 `sql/migrate_permissions.py` 播种。
 
 ### 设备分组与设备树
 
@@ -660,7 +660,7 @@ ws.onmessage = (e) => console.log(JSON.parse(e.data))
 
 - 全部路由需要有效 JWT：无 token 返回 `401`。
 - 每个路由绑定一个无人机权限点，权限不足返回 `403`；权限点来自数据库 `permissions` /
-  `role_permissions`（种子脚本 `sql/migrate_drone_permissions.py`）。
+  `role_permissions`（种子脚本 `sql/migrate_permissions.py`）。
 - 权限点与路由的映射见 `crates/rustcam-media/src/drone_gateway/permissions.rs`。
 
 错误状态码（真实 HTTP 状态码，body 仍是 `{code, message, data}`）：
