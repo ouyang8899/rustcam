@@ -7,6 +7,7 @@ use tonic::{Request, Response, Status};
 
 use crate::control;
 use crate::state::DroneState;
+use rustcam_drone_core::wire;
 
 pub struct ControlServiceImpl {
     state: DroneState,
@@ -39,6 +40,12 @@ impl ControlService for ControlServiceImpl {
         request: Request<AcquireRequest>,
     ) -> Result<Response<Lease>, Status> {
         let r = request.into_inner();
+        wire::recv(
+            wire::MEDIA,
+            wire::SERVICE,
+            "ControlService/AcquireControl",
+            &r,
+        );
         // 缺省视为允许接管，保持与改造前一致的行为
         let allow_takeover = r.allow_takeover.unwrap_or(true);
         let outcome = control::acquire(
@@ -52,7 +59,14 @@ impl ControlService for ControlServiceImpl {
         )
         .await
         .map_err(Status::invalid_argument)?;
-        Ok(Response::new(to_lease(&outcome)))
+        let resp = to_lease(&outcome);
+        wire::send(
+            wire::SERVICE,
+            wire::MEDIA,
+            "ControlService/AcquireControl",
+            &resp,
+        );
+        Ok(Response::new(resp))
     }
 
     async fn release_control(
@@ -60,7 +74,13 @@ impl ControlService for ControlServiceImpl {
         request: Request<ReleaseRequest>,
     ) -> Result<Response<ReleaseReply>, Status> {
         let r = request.into_inner();
-        match control::release(
+        wire::recv(
+            wire::MEDIA,
+            wire::SERVICE,
+            "ControlService/ReleaseControl",
+            &r,
+        );
+        let resp = match control::release(
             &self.state,
             &r.drone_tag,
             &r.control_type,
@@ -69,15 +89,22 @@ impl ControlService for ControlServiceImpl {
         )
         .await
         {
-            Ok(lease) => Ok(Response::new(ReleaseReply {
+            Ok(lease) => ReleaseReply {
                 released: true,
                 reason: format!("released by {}", lease.holder),
-            })),
-            Err(e) => Ok(Response::new(ReleaseReply {
+            },
+            Err(e) => ReleaseReply {
                 released: false,
                 reason: e,
-            })),
-        }
+            },
+        };
+        wire::send(
+            wire::SERVICE,
+            wire::MEDIA,
+            "ControlService/ReleaseControl",
+            &resp,
+        );
+        Ok(Response::new(resp))
     }
 
     async fn preempt_control(
@@ -85,6 +112,12 @@ impl ControlService for ControlServiceImpl {
         request: Request<PreemptRequest>,
     ) -> Result<Response<Lease>, Status> {
         let r = request.into_inner();
+        wire::recv(
+            wire::MEDIA,
+            wire::SERVICE,
+            "ControlService/PreemptControl",
+            &r,
+        );
         let outcome = control::preempt(
             &self.state,
             &r.drone_tag,
@@ -95,7 +128,14 @@ impl ControlService for ControlServiceImpl {
         )
         .await
         .map_err(Status::invalid_argument)?;
-        Ok(Response::new(to_lease(&outcome)))
+        let resp = to_lease(&outcome);
+        wire::send(
+            wire::SERVICE,
+            wire::MEDIA,
+            "ControlService/PreemptControl",
+            &resp,
+        );
+        Ok(Response::new(resp))
     }
 
     async fn renew_control(
@@ -103,7 +143,8 @@ impl ControlService for ControlServiceImpl {
         request: Request<RenewRequest>,
     ) -> Result<Response<Lease>, Status> {
         let r = request.into_inner();
-        match control::renew(
+        wire::recv(wire::MEDIA, wire::SERVICE, "ControlService/RenewControl", &r);
+        let resp = match control::renew(
             &self.state,
             &r.drone_tag,
             &r.control_type,
@@ -112,15 +153,17 @@ impl ControlService for ControlServiceImpl {
         )
         .await
         {
-            Ok(outcome) => Ok(Response::new(to_lease(&outcome))),
-            Err(e) => Ok(Response::new(Lease {
+            Ok(outcome) => to_lease(&outcome),
+            Err(e) => Lease {
                 drone_tag: r.drone_tag,
                 control_type: r.control_type,
                 granted: false,
                 reason: e,
                 ..Default::default()
-            })),
-        }
+            },
+        };
+        wire::send(wire::SERVICE, wire::MEDIA, "ControlService/RenewControl", &resp);
+        Ok(Response::new(resp))
     }
 
     async fn force_release_control(
@@ -128,7 +171,13 @@ impl ControlService for ControlServiceImpl {
         request: Request<ForceReleaseRequest>,
     ) -> Result<Response<ReleaseReply>, Status> {
         let r = request.into_inner();
-        match control::release(
+        wire::recv(
+            wire::MEDIA,
+            wire::SERVICE,
+            "ControlService/ForceReleaseControl",
+            &r,
+        );
+        let resp = match control::release(
             &self.state,
             &r.drone_tag,
             &r.control_type,
@@ -137,15 +186,22 @@ impl ControlService for ControlServiceImpl {
         )
         .await
         {
-            Ok(_) => Ok(Response::new(ReleaseReply {
+            Ok(_) => ReleaseReply {
                 released: true,
                 reason: "force released".into(),
-            })),
-            Err(e) => Ok(Response::new(ReleaseReply {
+            },
+            Err(e) => ReleaseReply {
                 released: false,
                 reason: e,
-            })),
-        }
+            },
+        };
+        wire::send(
+            wire::SERVICE,
+            wire::MEDIA,
+            "ControlService/ForceReleaseControl",
+            &resp,
+        );
+        Ok(Response::new(resp))
     }
 
     async fn get_control_state(
@@ -153,6 +209,12 @@ impl ControlService for ControlServiceImpl {
         request: Request<StateRequest>,
     ) -> Result<Response<StateReply>, Status> {
         let r = request.into_inner();
+        wire::recv(
+            wire::MEDIA,
+            wire::SERVICE,
+            "ControlService/GetControlState",
+            &r,
+        );
         let lease = control::get(&self.state, &r.drone_tag, &r.control_type)
             .await
             .map(|l| Lease {
@@ -174,12 +236,19 @@ impl ControlService for ControlServiceImpl {
                 expires_at_ms: p.expires_at_ms,
                 allow_takeover: p.allow_takeover,
             });
-        Ok(Response::new(StateReply {
+        let resp = StateReply {
             held: lease.is_some(),
             lease,
             pending,
             device_exclusive: control::device_exclusive(&self.state, &r.drone_tag),
-        }))
+        };
+        wire::send(
+            wire::SERVICE,
+            wire::MEDIA,
+            "ControlService/GetControlState",
+            &resp,
+        );
+        Ok(Response::new(resp))
     }
 
     async fn respond_takeover(
@@ -187,6 +256,12 @@ impl ControlService for ControlServiceImpl {
         request: Request<TakeoverRequest>,
     ) -> Result<Response<Lease>, Status> {
         let r = request.into_inner();
+        wire::recv(
+            wire::MEDIA,
+            wire::SERVICE,
+            "ControlService/RespondTakeover",
+            &r,
+        );
         let outcome = control::respond_takeover(
             &self.state,
             &r.drone_tag,
@@ -196,7 +271,14 @@ impl ControlService for ControlServiceImpl {
         )
         .await
         .map_err(Status::invalid_argument)?;
-        Ok(Response::new(to_lease(&outcome)))
+        let resp = to_lease(&outcome);
+        wire::send(
+            wire::SERVICE,
+            wire::MEDIA,
+            "ControlService/RespondTakeover",
+            &resp,
+        );
+        Ok(Response::new(resp))
     }
 
     async fn send_command(
@@ -204,8 +286,14 @@ impl ControlService for ControlServiceImpl {
         request: Request<rustcam_drone_proto::common::Command>,
     ) -> Result<Response<rustcam_drone_proto::common::CommandReply>, Status> {
         let cmd = request.into_inner();
-        Ok(Response::new(
-            crate::commands::submit(&self.state, cmd).await,
-        ))
+        wire::recv(wire::MEDIA, wire::SERVICE, "ControlService/SendCommand", &cmd);
+        let resp = crate::commands::submit(&self.state, cmd).await;
+        wire::send(
+            wire::SERVICE,
+            wire::MEDIA,
+            "ControlService/SendCommand",
+            &resp,
+        );
+        Ok(Response::new(resp))
     }
 }

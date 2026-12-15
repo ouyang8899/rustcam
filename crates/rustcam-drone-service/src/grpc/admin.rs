@@ -9,6 +9,7 @@ use tonic::{Request, Response, Status};
 
 use crate::admin;
 use crate::state::DroneState;
+use rustcam_drone_core::wire;
 
 pub struct AdminServiceImpl {
     state: DroneState,
@@ -47,13 +48,27 @@ impl AdminServiceImpl {
 impl AdminService for AdminServiceImpl {
     async fn list_drone_profiles(
         &self,
-        _request: Request<proto::Empty>,
+        request: Request<proto::Empty>,
     ) -> Result<Response<DroneProfileList>, Status> {
+        let req = request.into_inner();
+        wire::recv(
+            wire::MEDIA,
+            wire::SERVICE,
+            "AdminService/ListDroneProfiles",
+            &req,
+        );
         let profiles = admin::list_profiles(&self.state)
             .iter()
             .map(admin::profile_to_proto)
             .collect();
-        Ok(Response::new(DroneProfileList { profiles }))
+        let resp = DroneProfileList { profiles };
+        wire::send(
+            wire::SERVICE,
+            wire::MEDIA,
+            "AdminService/ListDroneProfiles",
+            &resp,
+        );
+        Ok(Response::new(resp))
     }
 
     async fn upsert_drone_profile(
@@ -61,6 +76,12 @@ impl AdminService for AdminServiceImpl {
         request: Request<DroneProfile>,
     ) -> Result<Response<DroneProfile>, Status> {
         let mut profile = request.into_inner();
+        wire::recv(
+            wire::MEDIA,
+            wire::SERVICE,
+            "AdminService/UpsertDroneProfile",
+            &profile,
+        );
         let operator = if profile.operator.trim().is_empty() {
             "admin".to_string()
         } else {
@@ -81,7 +102,14 @@ impl AdminService for AdminServiceImpl {
         // 链路参数已落库 → 重算并下发，adapter 立即生效（保存即生效）。
         self.notify_link_changed(&previous_adapter, &record.adapter_id)
             .await;
-        Ok(Response::new(admin::profile_to_proto(&record)))
+        let resp = admin::profile_to_proto(&record);
+        wire::send(
+            wire::SERVICE,
+            wire::MEDIA,
+            "AdminService/UpsertDroneProfile",
+            &resp,
+        );
+        Ok(Response::new(resp))
     }
 
 
@@ -89,37 +117,55 @@ impl AdminService for AdminServiceImpl {
         &self,
         request: Request<DeviceRequest>,
     ) -> Result<Response<DeleteReply>, Status> {
-        let drone_tag = request.into_inner().drone_tag;
+        let req = request.into_inner();
+        wire::recv(
+            wire::MEDIA,
+            wire::SERVICE,
+            "AdminService/DeleteDroneProfile",
+            &req,
+        );
+        let drone_tag = req.drone_tag;
         let previous_adapter = admin::previous_adapter_id(&self.state, &drone_tag);
         let deleted = admin::delete_profile(&self.state, &drone_tag, "admin")
             .await
             .map_err(Status::internal)?;
         // 档案没了 → 该机要从 adapter 的分配列表里消失，adapter 关链。
         self.notify_link_changed(&previous_adapter, "").await;
-        Ok(Response::new(DeleteReply {
+        let resp = DeleteReply {
             deleted,
             reason: if deleted {
                 String::new()
             } else {
                 format!("drone `{drone_tag}` not found")
             },
-        }))
+        };
+        wire::send(
+            wire::SERVICE,
+            wire::MEDIA,
+            "AdminService/DeleteDroneProfile",
+            &resp,
+        );
+        Ok(Response::new(resp))
     }
 
     async fn list_routes(
         &self,
         request: Request<RouteListRequest>,
     ) -> Result<Response<RouteList>, Status> {
-        let drone_tag = request.into_inner().drone_tag;
-        let routes = admin::list_routes(&self.state, &drone_tag)
+        let req = request.into_inner();
+        wire::recv(wire::MEDIA, wire::SERVICE, "AdminService/ListRoutes", &req);
+        let routes = admin::list_routes(&self.state, &req.drone_tag)
             .iter()
             .map(admin::route_to_proto)
             .collect();
-        Ok(Response::new(RouteList { routes }))
+        let resp = RouteList { routes };
+        wire::send(wire::SERVICE, wire::MEDIA, "AdminService/ListRoutes", &resp);
+        Ok(Response::new(resp))
     }
 
     async fn upsert_route(&self, request: Request<Route>) -> Result<Response<Route>, Status> {
         let route = request.into_inner();
+        wire::recv(wire::MEDIA, wire::SERVICE, "AdminService/UpsertRoute", &route);
         let operator = if route.operator.is_empty() {
             "admin".to_string()
         } else {
@@ -128,7 +174,9 @@ impl AdminService for AdminServiceImpl {
         let record = admin::upsert_route(&self.state, route, &operator)
             .await
             .map_err(Status::invalid_argument)?;
-        Ok(Response::new(admin::route_to_proto(&record)))
+        let resp = admin::route_to_proto(&record);
+        wire::send(wire::SERVICE, wire::MEDIA, "AdminService/UpsertRoute", &resp);
+        Ok(Response::new(resp))
     }
 
     async fn delete_route(
@@ -136,6 +184,7 @@ impl AdminService for AdminServiceImpl {
         request: Request<RouteDeleteRequest>,
     ) -> Result<Response<DeleteReply>, Status> {
         let req = request.into_inner();
+        wire::recv(wire::MEDIA, wire::SERVICE, "AdminService/DeleteRoute", &req);
         let operator = if req.operator.is_empty() {
             "admin"
         } else {
@@ -144,14 +193,16 @@ impl AdminService for AdminServiceImpl {
         let deleted = admin::delete_route(&self.state, &req.id, operator)
             .await
             .map_err(Status::internal)?;
-        Ok(Response::new(DeleteReply {
+        let resp = DeleteReply {
             deleted,
             reason: if deleted {
                 String::new()
             } else {
                 format!("route `{}` not found", req.id)
             },
-        }))
+        };
+        wire::send(wire::SERVICE, wire::MEDIA, "AdminService/DeleteRoute", &resp);
+        Ok(Response::new(resp))
     }
 
     async fn execute_route(
@@ -159,6 +210,12 @@ impl AdminService for AdminServiceImpl {
         request: Request<RouteExecuteRequest>,
     ) -> Result<Response<proto::CommandReply>, Status> {
         let req = request.into_inner();
+        wire::recv(
+            wire::MEDIA,
+            wire::SERVICE,
+            "AdminService/ExecuteRoute",
+            &req,
+        );
         let reply = admin::execute_route(
             &self.state,
             &req.route_id,
@@ -175,6 +232,12 @@ impl AdminService for AdminServiceImpl {
                 Status::failed_precondition(e)
             }
         })?;
+        wire::send(
+            wire::SERVICE,
+            wire::MEDIA,
+            "AdminService/ExecuteRoute",
+            &reply,
+        );
         Ok(Response::new(reply))
     }
 
@@ -183,6 +246,7 @@ impl AdminService for AdminServiceImpl {
         request: Request<AuditListRequest>,
     ) -> Result<Response<AuditList>, Status> {
         let req = request.into_inner();
+        wire::recv(wire::MEDIA, wire::SERVICE, "AdminService/ListAudits", &req);
         let limit = if req.limit <= 0 {
             200
         } else {
@@ -202,31 +266,51 @@ impl AdminService for AdminServiceImpl {
                 detail: a.detail,
             })
             .collect();
-        Ok(Response::new(AuditList { records }))
+        let resp = AuditList { records };
+        wire::send(wire::SERVICE, wire::MEDIA, "AdminService/ListAudits", &resp);
+        Ok(Response::new(resp))
     }
 
     async fn get_adapter(
         &self,
         request: Request<AdapterRequest>,
     ) -> Result<Response<Adapter>, Status> {
-        let adapter_id = request.into_inner().adapter_id;
+        let req = request.into_inner();
+        wire::recv(wire::MEDIA, wire::SERVICE, "AdminService/GetAdapter", &req);
+        let adapter_id = req.adapter_id;
         let row = admin::get_adapter(&self.state, &adapter_id)
             .await
             .map_err(Status::internal)?
             .ok_or_else(|| Status::not_found(format!("adapter `{adapter_id}` not found")))?;
-        Ok(Response::new(admin::adapter_to_proto(&row)))
+        let resp = admin::adapter_to_proto(&row);
+        wire::send(wire::SERVICE, wire::MEDIA, "AdminService/GetAdapter", &resp);
+        Ok(Response::new(resp))
     }
 
     async fn list_adapters(
         &self,
         request: Request<ListAdaptersRequest>,
     ) -> Result<Response<AdapterList>, Status> {
-        let include_disabled = request.into_inner().include_disabled;
+        let req = request.into_inner();
+        wire::recv(
+            wire::MEDIA,
+            wire::SERVICE,
+            "AdminService/ListAdapters",
+            &req,
+        );
+        let include_disabled = req.include_disabled;
         let rows = admin::list_adapters(&self.state, include_disabled)
             .await
             .map_err(Status::internal)?;
         let adapters = rows.iter().map(admin::adapter_to_proto).collect();
-        Ok(Response::new(AdapterList { adapters }))
+        let resp = AdapterList { adapters };
+        wire::send(
+            wire::SERVICE,
+            wire::MEDIA,
+            "AdminService/ListAdapters",
+            &resp,
+        );
+        Ok(Response::new(resp))
     }
 
     async fn upsert_adapter(
@@ -234,6 +318,12 @@ impl AdminService for AdminServiceImpl {
         request: Request<Adapter>,
     ) -> Result<Response<Adapter>, Status> {
         let adapter = request.into_inner();
+        wire::recv(
+            wire::MEDIA,
+            wire::SERVICE,
+            "AdminService/UpsertAdapter",
+            &adapter,
+        );
         let operator = if adapter.operator.trim().is_empty() {
             "admin".to_string()
         } else {
@@ -244,7 +334,14 @@ impl AdminService for AdminServiceImpl {
             .map_err(Status::invalid_argument)?;
         // 端点由 adapter 的 bind_addr + 端口段拼出，bind_addr 变了端点就变了。
         self.notify_link_changed("", &row.adapter_id).await;
-        Ok(Response::new(admin::adapter_to_proto(&row)))
+        let resp = admin::adapter_to_proto(&row);
+        wire::send(
+            wire::SERVICE,
+            wire::MEDIA,
+            "AdminService/UpsertAdapter",
+            &resp,
+        );
+        Ok(Response::new(resp))
     }
 
     async fn set_adapter_enabled(
@@ -252,6 +349,12 @@ impl AdminService for AdminServiceImpl {
         request: Request<SetAdapterEnabledRequest>,
     ) -> Result<Response<Adapter>, Status> {
         let req = request.into_inner();
+        wire::recv(
+            wire::MEDIA,
+            wire::SERVICE,
+            "AdminService/SetAdapterEnabled",
+            &req,
+        );
         let operator = if req.operator.trim().is_empty() {
             "admin".to_string()
         } else {
@@ -266,6 +369,13 @@ impl AdminService for AdminServiceImpl {
                     Status::internal(e)
                 }
             })?;
-        Ok(Response::new(admin::adapter_to_proto(&row)))
+        let resp = admin::adapter_to_proto(&row);
+        wire::send(
+            wire::SERVICE,
+            wire::MEDIA,
+            "AdminService/SetAdapterEnabled",
+            &resp,
+        );
+        Ok(Response::new(resp))
     }
 }

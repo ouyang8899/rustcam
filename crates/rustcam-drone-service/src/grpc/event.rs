@@ -3,6 +3,7 @@ use std::sync::atomic::Ordering;
 
 use rustcam_drone_core::event::DroneEvent;
 use rustcam_drone_core::metrics::names;
+use rustcam_drone_core::wire;
 use rustcam_drone_proto::control::event_service_server::EventService;
 use rustcam_drone_proto::control::{EventMessage, SubscribeRequest};
 use tokio::sync::{broadcast, mpsc};
@@ -93,9 +94,13 @@ impl EventService for EventServiceImpl {
         &self,
         request: Request<SubscribeRequest>,
     ) -> Result<Response<Self::SubscribeStream>, Status> {
-        let filter = request.into_inner().drone_tags;
-        let rx = self.subscribe_to_channel(filter).await;
-        let stream = ReceiverStream::new(rx).map(Ok);
+        let req = request.into_inner();
+        wire::recv(wire::MEDIA, wire::SERVICE, "EventService/Subscribe", &req);
+        let rx = self.subscribe_to_channel(req.drone_tags).await;
+        let stream = ReceiverStream::new(rx).map(|msg| {
+            wire::send(wire::SERVICE, wire::MEDIA, "EventService/Subscribe", &msg);
+            Ok(msg)
+        });
         Ok(Response::new(Box::pin(stream)))
     }
 }

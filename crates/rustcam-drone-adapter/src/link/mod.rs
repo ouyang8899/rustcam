@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rustcam_drone_core::reconnect::Backoff;
+use rustcam_drone_core::wire;
 use rustcam_drone_fc::components::ComponentTable;
 use rustcam_drone_fc::link::LinkConfig;
 use rustcam_drone_proto::common::CommandReply;
@@ -16,6 +17,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc;
 use tokio::sync::watch;
 use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::StreamExt;
 use tonic::transport::Endpoint;
 
 use crate::config::AdapterConfig;
@@ -202,7 +204,11 @@ async fn serve(cfg: &AdapterConfig, ledger: Arc<CommandLedger>) -> anyhow::Resul
         .map_err(|_| anyhow::anyhow!("failed to resend pending reply"))?;
     }
 
-    let mut inbound = client.open(ReceiverStream::new(rx)).await?.into_inner();
+    let outbound = ReceiverStream::new(rx).map(|msg| {
+        wire::send(wire::ADAPTER, wire::SERVICE, "AdapterLink/Open", &msg);
+        msg
+    });
+    let mut inbound = client.open(outbound).await?.into_inner();
 
     let pool = Arc::new(FcPool::default());
     // 共享端点按会话存活：同一 `udpin` 端口只绑定一次，供多架飞控复用。
@@ -242,6 +248,7 @@ async fn run_session(
         let Some(msg) = message else {
             return Ok(());
         };
+        wire::recv(wire::SERVICE, wire::ADAPTER, "AdapterLink/Open", &msg);
         handle_service_message(
             msg,
             cfg,

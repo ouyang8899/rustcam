@@ -8,6 +8,7 @@ use tonic::{Request, Response, Status};
 
 use crate::shadow;
 use crate::state::{DeviceEntry, DroneProfileRecord, DroneState};
+use rustcam_drone_core::wire;
 
 pub struct QueryServiceImpl {
     state: DroneState,
@@ -92,18 +93,24 @@ impl QueryServiceImpl {
 impl QueryService for QueryServiceImpl {
     async fn list_devices(
         &self,
-        _request: Request<proto::Empty>,
+        request: Request<proto::Empty>,
     ) -> Result<Response<DeviceList>, Status> {
-        Ok(Response::new(DeviceList {
+        let req = request.into_inner();
+        wire::recv(wire::MEDIA, wire::SERVICE, "QueryService/ListDevices", &req);
+        let resp = DeviceList {
             devices: self.all_devices(),
-        }))
+        };
+        wire::send(wire::SERVICE, wire::MEDIA, "QueryService/ListDevices", &resp);
+        Ok(Response::new(resp))
     }
 
     async fn get_device(
         &self,
         request: Request<DeviceRequest>,
     ) -> Result<Response<DeviceInfo>, Status> {
-        let drone_tag = request.into_inner().drone_tag;
+        let req = request.into_inner();
+        wire::recv(wire::MEDIA, wire::SERVICE, "QueryService/GetDevice", &req);
+        let drone_tag = req.drone_tag;
         let profile = self
             .state
             .profiles
@@ -111,28 +118,60 @@ impl QueryService for QueryServiceImpl {
             .map(|p| p.value().clone());
         let live = self.state.devices.get(&drone_tag).map(|d| d.clone());
         if profile.is_none() && live.is_none() {
-            return Err(Status::not_found(format!("unknown device `{drone_tag}`")));
+            let status = Status::not_found(format!("unknown device `{drone_tag}`"));
+            wire::send(
+                wire::SERVICE,
+                wire::MEDIA,
+                "QueryService/GetDevice",
+                &status,
+            );
+            return Err(status);
         }
-        Ok(Response::new(Self::device_info(
-            live.as_ref(),
-            profile.as_ref(),
-            &drone_tag,
-        )))
+        let resp = Self::device_info(live.as_ref(), profile.as_ref(), &drone_tag);
+        wire::send(wire::SERVICE, wire::MEDIA, "QueryService/GetDevice", &resp);
+        Ok(Response::new(resp))
     }
 
     async fn get_telemetry(
         &self,
         request: Request<DeviceRequest>,
     ) -> Result<Response<proto::Telemetry>, Status> {
-        let drone_tag = request.into_inner().drone_tag;
+        let req = request.into_inner();
+        wire::recv(wire::MEDIA, wire::SERVICE, "QueryService/GetTelemetry", &req);
+        let drone_tag = req.drone_tag;
         let Some(entry) = self.state.devices.get(&drone_tag) else {
-            return Err(Status::not_found(format!("unknown device `{drone_tag}`")));
+            let status = Status::not_found(format!("unknown device `{drone_tag}`"));
+            wire::send(
+                wire::SERVICE,
+                wire::MEDIA,
+                "QueryService/GetTelemetry",
+                &status,
+            );
+            return Err(status);
         };
         match &entry.last_telemetry {
-            Some(t) => Ok(Response::new(shadow::to_proto(t))),
-            None => Err(Status::not_found(format!(
-                "no telemetry received for `{drone_tag}` yet"
-            ))),
+            Some(t) => {
+                let resp = shadow::to_proto(t);
+                wire::send(
+                    wire::SERVICE,
+                    wire::MEDIA,
+                    "QueryService/GetTelemetry",
+                    &resp,
+                );
+                Ok(Response::new(resp))
+            }
+            None => {
+                let status = Status::not_found(format!(
+                    "no telemetry received for `{drone_tag}` yet"
+                ));
+                wire::send(
+                    wire::SERVICE,
+                    wire::MEDIA,
+                    "QueryService/GetTelemetry",
+                    &status,
+                );
+                Err(status)
+            }
         }
     }
 
@@ -140,21 +179,35 @@ impl QueryService for QueryServiceImpl {
         &self,
         request: Request<CommandStatusRequest>,
     ) -> Result<Response<CommandStatus>, Status> {
-        let cmd_id = request.into_inner().cmd_id;
-        match self.state.commands.get(&cmd_id) {
-            Some(record) => Ok(Response::new(CommandStatus {
+        let req = request.into_inner();
+        wire::recv(
+            wire::MEDIA,
+            wire::SERVICE,
+            "QueryService/GetCommandStatus",
+            &req,
+        );
+        let cmd_id = req.cmd_id;
+        let resp = match self.state.commands.get(&cmd_id) {
+            Some(record) => CommandStatus {
                 cmd_id: record.cmd_id.clone(),
                 status: record.status.clone(),
                 message: record.message.clone(),
                 drone_tag: record.drone_tag.clone(),
-            })),
-            None => Ok(Response::new(CommandStatus {
+            },
+            None => CommandStatus {
                 cmd_id,
                 status: "unknown".into(),
                 message: "command not found".into(),
                 drone_tag: String::new(),
-            })),
-        }
+            },
+        };
+        wire::send(
+            wire::SERVICE,
+            wire::MEDIA,
+            "QueryService/GetCommandStatus",
+            &resp,
+        );
+        Ok(Response::new(resp))
     }
 
     async fn list_alerts(
@@ -162,6 +215,7 @@ impl QueryService for QueryServiceImpl {
         request: Request<AlertListRequest>,
     ) -> Result<Response<AlertList>, Status> {
         let req = request.into_inner();
+        wire::recv(wire::MEDIA, wire::SERVICE, "QueryService/ListAlerts", &req);
         let limit = if req.limit <= 0 {
             100
         } else {
@@ -179,7 +233,9 @@ impl QueryService for QueryServiceImpl {
                 ts_ms: a.ts_ms,
             })
             .collect();
-        Ok(Response::new(AlertList { alerts }))
+        let resp = AlertList { alerts };
+        wire::send(wire::SERVICE, wire::MEDIA, "QueryService/ListAlerts", &resp);
+        Ok(Response::new(resp))
     }
 
     async fn get_telemetry_history(
@@ -187,6 +243,12 @@ impl QueryService for QueryServiceImpl {
         request: Request<TelemetryHistoryRequest>,
     ) -> Result<Response<TelemetryHistory>, Status> {
         let req = request.into_inner();
+        wire::recv(
+            wire::MEDIA,
+            wire::SERVICE,
+            "QueryService/GetTelemetryHistory",
+            &req,
+        );
         let limit = if req.limit <= 0 {
             5_000
         } else {
@@ -203,7 +265,14 @@ impl QueryService for QueryServiceImpl {
                 .telemetry_history(&req.drone_tag, req.start_ms, req.end_ms, limit),
         };
         let samples = samples.iter().map(shadow::to_proto).collect();
-        Ok(Response::new(TelemetryHistory { samples }))
+        let resp = TelemetryHistory { samples };
+        wire::send(
+            wire::SERVICE,
+            wire::MEDIA,
+            "QueryService/GetTelemetryHistory",
+            &resp,
+        );
+        Ok(Response::new(resp))
     }
 }
 
@@ -260,6 +329,54 @@ mod tests {
             },
         );
         state
+    }
+
+    #[tokio::test]
+    async fn list_devices_emits_wire_lines() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for SharedBuf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedBuf {
+            type Writer = SharedBuf;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .with_writer(SharedBuf(buf.clone()))
+            .finish();
+
+        let svc = QueryServiceImpl::new(state_with_device());
+        // Use a process-global subscriber: `tracing`'s callsite interest cache is
+        // global, so a thread-local default would race with parallel tests.
+        let _ = tracing::subscriber::set_global_default(subscriber);
+        let _ = svc
+            .list_devices(Request::new(rustcam_drone_proto::common::Empty {}))
+            .await;
+
+        let out = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        assert!(
+            out.contains("mediaserver->drone-service QueryService/ListDevices recv: "),
+            "missing recv line: {out}"
+        );
+        assert!(
+            out.contains("drone-service->mediaserver QueryService/ListDevices send: "),
+            "missing send line: {out}"
+        );
     }
 
     #[tokio::test]

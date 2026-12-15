@@ -43,3 +43,6 @@ uuid = { workspace = true }
 geo = { workspace = true }
 geo-types = { workspace = true }
 geojson = { workspace = true }
+
+[dev-dependencies]
+tracing-subscriber = { workspace = true }

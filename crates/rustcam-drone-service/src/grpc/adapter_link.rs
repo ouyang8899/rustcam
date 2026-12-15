@@ -1,4 +1,5 @@
 use rustcam_drone_core::metrics::names;
+use rustcam_drone_core::wire;
 use rustcam_drone_proto::link::adapter_link_server::AdapterLink;
 use rustcam_drone_proto::link::{
     adapter_message, service_message, AdapterMessage, RegisterAck, ServiceMessage,
@@ -75,6 +76,7 @@ impl AdapterLink for AdapterLinkService {
                 loop {
                     match inbound.message().await {
                         Ok(Some(msg)) => {
+                            wire::recv(wire::ADAPTER, wire::SERVICE, "AdapterLink/Open", &msg);
                             if !registry.is_current(&adapter_id, generation) {
                                 tracing::warn!(
                                     adapter = %adapter_id,
@@ -97,7 +99,11 @@ impl AdapterLink for AdapterLinkService {
             registry.unregister(&adapter_id, generation).await;
         });
 
-        let stream = ReceiverStream::new(rx).map(|p| Ok(ServiceMessage { payload: Some(p) }));
+        let stream = ReceiverStream::new(rx).map(|p| {
+            let msg = ServiceMessage { payload: Some(p) };
+            wire::send(wire::SERVICE, wire::ADAPTER, "AdapterLink/Open", &msg);
+            Ok(msg)
+        });
         Ok(Response::new(Box::pin(stream)))
     }
 }

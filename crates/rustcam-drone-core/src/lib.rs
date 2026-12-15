@@ -6,3 +6,4 @@ pub mod logging;
 pub mod metrics;
 pub mod reconnect;
 pub mod telemetry;
+pub mod wire;

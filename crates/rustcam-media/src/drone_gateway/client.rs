@@ -5,6 +5,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::Stream;
 use rustcam_drone_core::reconnect::Backoff;
+use rustcam_drone_core::wire;
 use rustcam_drone_proto::common as proto;
 use rustcam_drone_proto::control::admin_service_client::AdminServiceClient;
 use rustcam_drone_proto::control::control_service_client::ControlServiceClient;
@@ -738,12 +739,11 @@ impl DroneClient {
             loop {
                 if current.is_none() {
                     let mut client = client.clone();
-                    match client
-                        .subscribe(SubscribeRequest {
-                            drone_tags: drone_tags.clone(),
-                        })
-                        .await
-                    {
+                    let req = SubscribeRequest {
+                        drone_tags: drone_tags.clone(),
+                    };
+                    wire::send(wire::MEDIA, wire::SERVICE, "EventService/Subscribe", &req);
+                    match client.subscribe(req).await {
                         Ok(resp) => {
                             backoff.reset();
                             current = Some(resp.into_inner());
@@ -767,6 +767,7 @@ impl DroneClient {
                 };
                 match message {
                     Ok(Some(msg)) => {
+                        wire::recv(wire::SERVICE, wire::MEDIA, "EventService/Subscribe", &msg);
                         current = Some(stream);
                         let dto = DroneEventDto {
                             msg_type: msg.msg_type,
@@ -1053,74 +1054,76 @@ fn adapter_dto(adapter: AdapterMsg) -> AdapterDto {
     }
 }
 
+async fn logged<T, F>(rpc: &str, fut: F) -> Result<T, DroneApiError>
+where
+    F: std::future::Future<Output = Result<tonic::Response<T>, tonic::Status>>,
+    T: std::fmt::Debug,
+{
+    match fut.await {
+        Ok(resp) => {
+            wire::recv(wire::SERVICE, wire::MEDIA, rpc, resp.get_ref());
+            Ok(resp.into_inner())
+        }
+        Err(status) => {
+            wire::recv(wire::SERVICE, wire::MEDIA, rpc, &status);
+            Err(map_grpc_status(&status))
+        }
+    }
+}
+
 #[async_trait]
 impl DroneApi for DroneClient {
     async fn ping(&self) -> Result<(), DroneApiError> {
         let mut query = self.query.clone();
-        query
-            .list_devices(proto::Empty {})
+        let req = proto::Empty {};
+        wire::send(wire::MEDIA, wire::SERVICE, "QueryService/ListDevices", &req);
+        logged("QueryService/ListDevices", query.list_devices(req))
             .await
             .map(|_| ())
-            .map_err(|e| map_grpc_status(&e))
     }
 
     async fn list_drones(&self) -> Result<Vec<DroneDto>, DroneApiError> {
         let mut query = self.query.clone();
-        let resp = query
-            .list_devices(proto::Empty {})
-            .await
-            .map_err(|e| map_grpc_status(&e))?;
-        Ok(resp
-            .into_inner()
-            .devices
-            .into_iter()
-            .map(drone_dto)
-            .collect())
+        let req = proto::Empty {};
+        wire::send(wire::MEDIA, wire::SERVICE, "QueryService/ListDevices", &req);
+        let resp = logged("QueryService/ListDevices", query.list_devices(req)).await?;
+        Ok(resp.devices.into_iter().map(drone_dto).collect())
     }
 
     async fn list_drone_profiles(&self) -> Result<Vec<DroneDto>, DroneApiError> {
         let mut admin = self.admin.clone();
-        let resp = admin
-            .list_drone_profiles(proto::Empty {})
-            .await
-            .map_err(|e| map_grpc_status(&e))?;
-        Ok(resp
-            .into_inner()
-            .profiles
-            .into_iter()
-            .map(profile_dto)
-            .collect())
+        let req = proto::Empty {};
+        wire::send(wire::MEDIA, wire::SERVICE, "AdminService/ListDroneProfiles", &req);
+        let resp = logged("AdminService/ListDroneProfiles", admin.list_drone_profiles(req)).await?;
+        Ok(resp.profiles.into_iter().map(profile_dto).collect())
     }
 
     async fn get_drone(&self, drone_tag: &str) -> Result<DroneDto, DroneApiError> {
         let mut query = self.query.clone();
-        let resp = query
-            .get_device(DeviceRequest {
-                drone_tag: drone_tag.to_string(),
-            })
-            .await
-            .map_err(|e| map_grpc_status(&e))?;
-        Ok(drone_dto(resp.into_inner()))
+        let req = DeviceRequest {
+            drone_tag: drone_tag.to_string(),
+        };
+        wire::send(wire::MEDIA, wire::SERVICE, "QueryService/GetDevice", &req);
+        let resp = logged("QueryService/GetDevice", query.get_device(req)).await?;
+        Ok(drone_dto(resp))
     }
 
     async fn save_drone(&self, drone: DroneDto, operator: &str) -> Result<DroneDto, DroneApiError> {
         let mut admin = self.admin.clone();
-        let resp = admin
-            .upsert_drone_profile(profile_msg(drone, operator))
-            .await
-            .map_err(|e| map_grpc_status(&e))?;
-        Ok(profile_dto(resp.into_inner()))
+        let req = profile_msg(drone, operator);
+        wire::send(wire::MEDIA, wire::SERVICE, "AdminService/UpsertDroneProfile", &req);
+        let resp = logged("AdminService/UpsertDroneProfile", admin.upsert_drone_profile(req)).await?;
+        Ok(profile_dto(resp))
     }
 
     async fn delete_drone(&self, drone_tag: &str) -> Result<bool, DroneApiError> {
         let mut admin = self.admin.clone();
-        let resp = admin
-            .delete_drone_profile(DeviceRequest {
-                drone_tag: drone_tag.to_string(),
-            })
-            .await
-            .map_err(|e| map_grpc_status(&e))?;
-        Ok(resp.into_inner().deleted)
+        let req = DeviceRequest {
+            drone_tag: drone_tag.to_string(),
+        };
+        wire::send(wire::MEDIA, wire::SERVICE, "AdminService/DeleteDroneProfile", &req);
+        let resp = logged("AdminService/DeleteDroneProfile", admin.delete_drone_profile(req)).await?;
+        Ok(resp.deleted)
     }
 
     async fn list_adapters(
@@ -1128,27 +1131,20 @@ impl DroneApi for DroneClient {
         include_disabled: bool,
     ) -> Result<Vec<AdapterDto>, DroneApiError> {
         let mut admin = self.admin.clone();
-        let resp = admin
-            .list_adapters(ListAdaptersRequest { include_disabled })
-            .await
-            .map_err(|e| map_grpc_status(&e))?;
-        Ok(resp
-            .into_inner()
-            .adapters
-            .into_iter()
-            .map(adapter_dto)
-            .collect())
+        let req = ListAdaptersRequest { include_disabled };
+        wire::send(wire::MEDIA, wire::SERVICE, "AdminService/ListAdapters", &req);
+        let resp = logged("AdminService/ListAdapters", admin.list_adapters(req)).await?;
+        Ok(resp.adapters.into_iter().map(adapter_dto).collect())
     }
 
     async fn get_adapter(&self, adapter_id: &str) -> Result<AdapterDto, DroneApiError> {
         let mut admin = self.admin.clone();
-        let resp = admin
-            .get_adapter(AdapterRequest {
-                adapter_id: adapter_id.to_string(),
-            })
-            .await
-            .map_err(|e| map_grpc_status(&e))?;
-        Ok(adapter_dto(resp.into_inner()))
+        let req = AdapterRequest {
+            adapter_id: adapter_id.to_string(),
+        };
+        wire::send(wire::MEDIA, wire::SERVICE, "AdminService/GetAdapter", &req);
+        let resp = logged("AdminService/GetAdapter", admin.get_adapter(req)).await?;
+        Ok(adapter_dto(resp))
     }
 
     async fn save_adapter(
@@ -1157,13 +1153,11 @@ impl DroneApi for DroneClient {
         operator: &str,
     ) -> Result<AdapterDto, DroneApiError> {
         let mut admin = self.admin.clone();
-        let mut msg = adapter_msg(adapter);
-        msg.operator = operator.to_string();
-        let resp = admin
-            .upsert_adapter(msg)
-            .await
-            .map_err(|e| map_grpc_status(&e))?;
-        Ok(adapter_dto(resp.into_inner()))
+        let mut req = adapter_msg(adapter);
+        req.operator = operator.to_string();
+        wire::send(wire::MEDIA, wire::SERVICE, "AdminService/UpsertAdapter", &req);
+        let resp = logged("AdminService/UpsertAdapter", admin.upsert_adapter(req)).await?;
+        Ok(adapter_dto(resp))
     }
 
     async fn set_adapter_enabled(
@@ -1173,52 +1167,43 @@ impl DroneApi for DroneClient {
         operator: &str,
     ) -> Result<AdapterDto, DroneApiError> {
         let mut admin = self.admin.clone();
-        let resp = admin
-            .set_adapter_enabled(SetAdapterEnabledRequest {
-                adapter_id: adapter_id.to_string(),
-                enabled,
-                operator: operator.to_string(),
-            })
-            .await
-            .map_err(|e| map_grpc_status(&e))?;
-        Ok(adapter_dto(resp.into_inner()))
+        let req = SetAdapterEnabledRequest {
+            adapter_id: adapter_id.to_string(),
+            enabled,
+            operator: operator.to_string(),
+        };
+        wire::send(wire::MEDIA, wire::SERVICE, "AdminService/SetAdapterEnabled", &req);
+        let resp = logged("AdminService/SetAdapterEnabled", admin.set_adapter_enabled(req)).await?;
+        Ok(adapter_dto(resp))
     }
 
     async fn list_routes(&self, drone_tag: &str) -> Result<Vec<RouteDto>, DroneApiError> {
         let mut admin = self.admin.clone();
-        let resp = admin
-            .list_routes(RouteListRequest {
-                drone_tag: drone_tag.to_string(),
-            })
-            .await
-            .map_err(|e| map_grpc_status(&e))?;
-        Ok(resp
-            .into_inner()
-            .routes
-            .into_iter()
-            .map(route_dto)
-            .collect())
+        let req = RouteListRequest {
+            drone_tag: drone_tag.to_string(),
+        };
+        wire::send(wire::MEDIA, wire::SERVICE, "AdminService/ListRoutes", &req);
+        let resp = logged("AdminService/ListRoutes", admin.list_routes(req)).await?;
+        Ok(resp.routes.into_iter().map(route_dto).collect())
     }
 
     async fn save_route(&self, route: RouteDto, operator: &str) -> Result<RouteDto, DroneApiError> {
         let mut admin = self.admin.clone();
-        let resp = admin
-            .upsert_route(route_msg(route, operator))
-            .await
-            .map_err(|e| map_grpc_status(&e))?;
-        Ok(route_dto(resp.into_inner()))
+        let req = route_msg(route, operator);
+        wire::send(wire::MEDIA, wire::SERVICE, "AdminService/UpsertRoute", &req);
+        let resp = logged("AdminService/UpsertRoute", admin.upsert_route(req)).await?;
+        Ok(route_dto(resp))
     }
 
     async fn delete_route(&self, id: &str, operator: &str) -> Result<bool, DroneApiError> {
         let mut admin = self.admin.clone();
-        let resp = admin
-            .delete_route(RouteDeleteRequest {
-                id: id.to_string(),
-                operator: operator.to_string(),
-            })
-            .await
-            .map_err(|e| map_grpc_status(&e))?;
-        Ok(resp.into_inner().deleted)
+        let req = RouteDeleteRequest {
+            id: id.to_string(),
+            operator: operator.to_string(),
+        };
+        wire::send(wire::MEDIA, wire::SERVICE, "AdminService/DeleteRoute", &req);
+        let resp = logged("AdminService/DeleteRoute", admin.delete_route(req)).await?;
+        Ok(resp.deleted)
     }
 
     async fn execute_route(
@@ -1229,56 +1214,47 @@ impl DroneApi for DroneClient {
         operator: &str,
     ) -> Result<CommandDto, DroneApiError> {
         let mut admin = self.admin.clone();
-        let resp = admin
-            .execute_route(RouteExecuteRequest {
-                route_id: id.to_string(),
-                operator: operator.to_string(),
-                drone_tag: drone_tag.to_string(),
-                lateral_offset_m,
-            })
-            .await
-            .map_err(|e| map_grpc_status(&e))?;
-        Ok(command_dto(resp.into_inner()))
+        let req = RouteExecuteRequest {
+            route_id: id.to_string(),
+            operator: operator.to_string(),
+            drone_tag: drone_tag.to_string(),
+            lateral_offset_m,
+        };
+        wire::send(wire::MEDIA, wire::SERVICE, "AdminService/ExecuteRoute", &req);
+        let resp = logged("AdminService/ExecuteRoute", admin.execute_route(req)).await?;
+        Ok(command_dto(resp))
     }
 
     async fn list_fences(&self) -> Result<Vec<FenceDto>, DroneApiError> {
         let mut geofence = self.geofence.clone();
-        let resp = geofence
-            .list_geofences(GeofenceListRequest {
-                only_enabled: false,
-            })
-            .await
-            .map_err(|e| map_grpc_status(&e))?;
-        Ok(resp
-            .into_inner()
-            .geofences
-            .into_iter()
-            .map(fence_dto)
-            .collect())
+        let req = GeofenceListRequest {
+            only_enabled: false,
+        };
+        wire::send(wire::MEDIA, wire::SERVICE, "GeofenceService/ListGeofences", &req);
+        let resp = logged("GeofenceService/ListGeofences", geofence.list_geofences(req)).await?;
+        Ok(resp.geofences.into_iter().map(fence_dto).collect())
     }
 
     async fn save_fence(&self, fence: FenceDto, operator: &str) -> Result<FenceDto, DroneApiError> {
         let mut geofence = self.geofence.clone();
-        let resp = geofence
-            .create_geofence(GeofenceUpsertRequest {
-                geofence: Some(fence_msg(fence)),
-                operator: operator.to_string(),
-            })
-            .await
-            .map_err(|e| map_grpc_status(&e))?;
-        Ok(fence_dto(resp.into_inner()))
+        let req = GeofenceUpsertRequest {
+            geofence: Some(fence_msg(fence)),
+            operator: operator.to_string(),
+        };
+        wire::send(wire::MEDIA, wire::SERVICE, "GeofenceService/CreateGeofence", &req);
+        let resp = logged("GeofenceService/CreateGeofence", geofence.create_geofence(req)).await?;
+        Ok(fence_dto(resp))
     }
 
     async fn delete_fence(&self, id: &str, operator: &str) -> Result<bool, DroneApiError> {
         let mut geofence = self.geofence.clone();
-        let resp = geofence
-            .delete_geofence(GeofenceDeleteRequest {
-                id: id.to_string(),
-                operator: operator.to_string(),
-            })
-            .await
-            .map_err(|e| map_grpc_status(&e))?;
-        Ok(resp.into_inner().deleted)
+        let req = GeofenceDeleteRequest {
+            id: id.to_string(),
+            operator: operator.to_string(),
+        };
+        wire::send(wire::MEDIA, wire::SERVICE, "GeofenceService/DeleteGeofence", &req);
+        let resp = logged("GeofenceService/DeleteGeofence", geofence.delete_geofence(req)).await?;
+        Ok(resp.deleted)
     }
 
     async fn send_command(
@@ -1295,29 +1271,26 @@ impl DroneApi for DroneClient {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        let resp = control
-            .send_command(proto::Command {
-                cmd_id,
-                drone_tag: drone_tag.to_string(),
-                r#type: req.kind,
-                params: req.params,
-                deadline_ms: req.deadline_ms,
-                operator: operator.to_string(),
-            })
-            .await
-            .map_err(|e| map_grpc_status(&e))?;
-        Ok(command_dto(resp.into_inner()))
+        let req = proto::Command {
+            cmd_id,
+            drone_tag: drone_tag.to_string(),
+            r#type: req.kind,
+            params: req.params,
+            deadline_ms: req.deadline_ms,
+            operator: operator.to_string(),
+        };
+        wire::send(wire::MEDIA, wire::SERVICE, "ControlService/SendCommand", &req);
+        let resp = logged("ControlService/SendCommand", control.send_command(req)).await?;
+        Ok(command_dto(resp))
     }
 
     async fn get_command(&self, cmd_id: &str) -> Result<CommandDto, DroneApiError> {
         let mut query = self.query.clone();
-        let resp = query
-            .get_command_status(CommandStatusRequest {
-                cmd_id: cmd_id.to_string(),
-            })
-            .await
-            .map_err(|e| map_grpc_status(&e))?;
-        let status = resp.into_inner();
+        let req = CommandStatusRequest {
+            cmd_id: cmd_id.to_string(),
+        };
+        wire::send(wire::MEDIA, wire::SERVICE, "QueryService/GetCommandStatus", &req);
+        let status = logged("QueryService/GetCommandStatus", query.get_command_status(req)).await?;
         Ok(CommandDto {
             cmd_id: status.cmd_id,
             drone_tag: status.drone_tag,
@@ -1333,15 +1306,13 @@ impl DroneApi for DroneClient {
         limit: i32,
     ) -> Result<Vec<AlertDto>, DroneApiError> {
         let mut query = self.query.clone();
-        let resp = query
-            .list_alerts(AlertListRequest {
-                drone_tag: drone_tag.to_string(),
-                limit,
-            })
-            .await
-            .map_err(|e| map_grpc_status(&e))?;
+        let req = AlertListRequest {
+            drone_tag: drone_tag.to_string(),
+            limit,
+        };
+        wire::send(wire::MEDIA, wire::SERVICE, "QueryService/ListAlerts", &req);
+        let resp = logged("QueryService/ListAlerts", query.list_alerts(req)).await?;
         Ok(resp
-            .into_inner()
             .alerts
             .into_iter()
             .map(|a| AlertDto {
@@ -1360,15 +1331,13 @@ impl DroneApi for DroneClient {
         limit: i32,
     ) -> Result<Vec<AuditDto>, DroneApiError> {
         let mut admin = self.admin.clone();
-        let resp = admin
-            .list_audits(AuditListRequest {
-                drone_tag: drone_tag.to_string(),
-                limit,
-            })
-            .await
-            .map_err(|e| map_grpc_status(&e))?;
+        let req = AuditListRequest {
+            drone_tag: drone_tag.to_string(),
+            limit,
+        };
+        wire::send(wire::MEDIA, wire::SERVICE, "AdminService/ListAudits", &req);
+        let resp = logged("AdminService/ListAudits", admin.list_audits(req)).await?;
         Ok(resp
-            .into_inner()
             .records
             .into_iter()
             .map(|a| AuditDto {
@@ -1391,17 +1360,15 @@ impl DroneApi for DroneClient {
         limit: i32,
     ) -> Result<Vec<TelemetryDto>, DroneApiError> {
         let mut query = self.query.clone();
-        let resp = query
-            .get_telemetry_history(TelemetryHistoryRequest {
-                drone_tag: drone_tag.to_string(),
-                start_ms,
-                end_ms,
-                limit,
-            })
-            .await
-            .map_err(|e| map_grpc_status(&e))?;
+        let req = TelemetryHistoryRequest {
+            drone_tag: drone_tag.to_string(),
+            start_ms,
+            end_ms,
+            limit,
+        };
+        wire::send(wire::MEDIA, wire::SERVICE, "QueryService/GetTelemetryHistory", &req);
+        let resp = logged("QueryService/GetTelemetryHistory", query.get_telemetry_history(req)).await?;
         Ok(resp
-            .into_inner()
             .samples
             .into_iter()
             .map(telemetry_dto)
@@ -1418,18 +1385,16 @@ impl DroneApi for DroneClient {
         allow_takeover: bool,
     ) -> Result<ControlDto, DroneApiError> {
         let mut control = self.control.clone();
-        let resp = control
-            .acquire_control(AcquireRequest {
-                drone_tag: drone_tag.to_string(),
-                control_type: control_type.to_string(),
-                operator: operator.to_string(),
-                priority,
-                lease_seconds,
-                allow_takeover: Some(allow_takeover),
-            })
-            .await
-            .map_err(|e| map_grpc_status(&e))?
-            .into_inner();
+        let req = AcquireRequest {
+            drone_tag: drone_tag.to_string(),
+            control_type: control_type.to_string(),
+            operator: operator.to_string(),
+            priority,
+            lease_seconds,
+            allow_takeover: Some(allow_takeover),
+        };
+        wire::send(wire::MEDIA, wire::SERVICE, "ControlService/AcquireControl", &req);
+        let resp = logged("ControlService/AcquireControl", control.acquire_control(req)).await?;
         Ok(ControlDto {
             drone_tag: resp.drone_tag,
             control_type: resp.control_type,
@@ -1454,16 +1419,14 @@ impl DroneApi for DroneClient {
         decision: &str,
     ) -> Result<ControlDto, DroneApiError> {
         let mut control = self.control.clone();
-        let resp = control
-            .respond_takeover(TakeoverRequest {
-                drone_tag: drone_tag.to_string(),
-                control_type: control_type.to_string(),
-                operator: operator.to_string(),
-                decision: decision.to_string(),
-            })
-            .await
-            .map_err(|e| map_grpc_status(&e))?
-            .into_inner();
+        let req = TakeoverRequest {
+            drone_tag: drone_tag.to_string(),
+            control_type: control_type.to_string(),
+            operator: operator.to_string(),
+            decision: decision.to_string(),
+        };
+        wire::send(wire::MEDIA, wire::SERVICE, "ControlService/RespondTakeover", &req);
+        let resp = logged("ControlService/RespondTakeover", control.respond_takeover(req)).await?;
         Ok(ControlDto {
             drone_tag: resp.drone_tag,
             control_type: resp.control_type,
@@ -1488,16 +1451,14 @@ impl DroneApi for DroneClient {
         lease_seconds: i32,
     ) -> Result<ControlDto, DroneApiError> {
         let mut control = self.control.clone();
-        let resp = control
-            .renew_control(RenewRequest {
-                drone_tag: drone_tag.to_string(),
-                control_type: control_type.to_string(),
-                operator: operator.to_string(),
-                lease_seconds,
-            })
-            .await
-            .map_err(|e| map_grpc_status(&e))?
-            .into_inner();
+        let req = RenewRequest {
+            drone_tag: drone_tag.to_string(),
+            control_type: control_type.to_string(),
+            operator: operator.to_string(),
+            lease_seconds,
+        };
+        wire::send(wire::MEDIA, wire::SERVICE, "ControlService/RenewControl", &req);
+        let resp = logged("ControlService/RenewControl", control.renew_control(req)).await?;
         Ok(ControlDto {
             drone_tag: resp.drone_tag,
             control_type: resp.control_type,
@@ -1523,17 +1484,15 @@ impl DroneApi for DroneClient {
         lease_seconds: i32,
     ) -> Result<ControlDto, DroneApiError> {
         let mut control = self.control.clone();
-        let resp = control
-            .preempt_control(PreemptRequest {
-                drone_tag: drone_tag.to_string(),
-                control_type: control_type.to_string(),
-                operator: operator.to_string(),
-                priority,
-                lease_seconds,
-            })
-            .await
-            .map_err(|e| map_grpc_status(&e))?
-            .into_inner();
+        let req = PreemptRequest {
+            drone_tag: drone_tag.to_string(),
+            control_type: control_type.to_string(),
+            operator: operator.to_string(),
+            priority,
+            lease_seconds,
+        };
+        wire::send(wire::MEDIA, wire::SERVICE, "ControlService/PreemptControl", &req);
+        let resp = logged("ControlService/PreemptControl", control.preempt_control(req)).await?;
         Ok(ControlDto {
             drone_tag: resp.drone_tag,
             control_type: resp.control_type,
@@ -1559,26 +1518,23 @@ impl DroneApi for DroneClient {
     ) -> Result<bool, DroneApiError> {
         let mut control = self.control.clone();
         if force {
-            let resp = control
-                .force_release_control(ForceReleaseRequest {
-                    drone_tag: drone_tag.to_string(),
-                    control_type: control_type.to_string(),
-                    operator: operator.to_string(),
-                })
-                .await
-                .map_err(|e| map_grpc_status(&e))?
-                .into_inner();
-            return Ok(resp.released);
-        }
-        let resp = control
-            .release_control(ReleaseRequest {
+            let req = ForceReleaseRequest {
                 drone_tag: drone_tag.to_string(),
                 control_type: control_type.to_string(),
                 operator: operator.to_string(),
-            })
-            .await
-            .map_err(|e| map_grpc_status(&e))?;
-        Ok(resp.into_inner().released)
+            };
+            wire::send(wire::MEDIA, wire::SERVICE, "ControlService/ForceReleaseControl", &req);
+            let resp = logged("ControlService/ForceReleaseControl", control.force_release_control(req)).await?;
+            return Ok(resp.released);
+        }
+        let req = ReleaseRequest {
+            drone_tag: drone_tag.to_string(),
+            control_type: control_type.to_string(),
+            operator: operator.to_string(),
+        };
+        wire::send(wire::MEDIA, wire::SERVICE, "ControlService/ReleaseControl", &req);
+        let resp = logged("ControlService/ReleaseControl", control.release_control(req)).await?;
+        Ok(resp.released)
     }
 
     async fn get_control(
@@ -1587,14 +1543,12 @@ impl DroneApi for DroneClient {
         control_type: &str,
     ) -> Result<ControlDto, DroneApiError> {
         let mut control = self.control.clone();
-        let resp = control
-            .get_control_state(StateRequest {
-                drone_tag: drone_tag.to_string(),
-                control_type: control_type.to_string(),
-            })
-            .await
-            .map_err(|e| map_grpc_status(&e))?
-            .into_inner();
+        let req = StateRequest {
+            drone_tag: drone_tag.to_string(),
+            control_type: control_type.to_string(),
+        };
+        wire::send(wire::MEDIA, wire::SERVICE, "ControlService/GetControlState", &req);
+        let resp = logged("ControlService/GetControlState", control.get_control_state(req)).await?;
         match resp.lease {
             Some(lease) => Ok(ControlDto {
                 drone_tag: lease.drone_tag,
@@ -1642,6 +1596,61 @@ pub type DeviceInfoDto = DroneDto;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn logged_helper_emits_recv_line_for_ok_and_err() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for SharedBuf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedBuf {
+            type Writer = SharedBuf;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .with_writer(SharedBuf(buf.clone()))
+            .finish();
+
+        // Thread-local: the media test binary already has a process-global
+        // subscriber (gb28181 sip_log), so a global here would collide.
+        let guard = tracing::subscriber::set_default(subscriber);
+
+        let _ = logged::<rustcam_drone_proto::control::DeviceList, _>(
+            "QueryService/ListDevices",
+            async { Ok::<_, tonic::Status>(tonic::Response::new(Default::default())) },
+        )
+        .await;
+        let _ = logged::<rustcam_drone_proto::control::DeviceList, _>(
+            "QueryService/ListDevices",
+            async { Err::<tonic::Response<_>, _>(tonic::Status::not_found("nope")) },
+        )
+        .await;
+
+        drop(guard);
+        let out = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        assert!(
+            out.matches("drone-service->mediaserver QueryService/ListDevices recv: ")
+                .count()
+                >= 2,
+            "expected ok and err recv lines: {out}"
+        );
+        assert!(out.contains("nope"), "status message lost: {out}");
+    }
 
     #[test]
     fn telemetry_dto_carries_drone_tag() {
