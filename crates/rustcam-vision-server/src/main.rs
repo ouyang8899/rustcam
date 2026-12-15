@@ -79,11 +79,5 @@ async fn main() -> anyhow::Result<()> {
 }
 
 fn init_tracing(config: &VisionConfig) {
-    let level = match config.log_level.to_ascii_lowercase().as_str() {
-        "debug" => tracing::Level::DEBUG,
-        "warn" => tracing::Level::WARN,
-        "error" => tracing::Level::ERROR,
-        _ => tracing::Level::INFO,
-    };
-    tracing_subscriber::fmt().with_max_level(level).init();
+    rustcam_vision_server::logging::init(&config.log_dir, &config.log_level);
 }

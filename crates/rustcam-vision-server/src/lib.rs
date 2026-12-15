@@ -1,6 +1,7 @@
 pub mod config;
 pub mod engine;
 pub mod frame;
+pub mod logging;
 pub mod manager;
 pub mod node;
 pub mod pipeline;
