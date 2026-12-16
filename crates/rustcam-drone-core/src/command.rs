@@ -1,8 +1,16 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const SUPPORTED_COMMAND_KINDS: [&str; 6] =
-    ["rtl", "takeoff", "land", "goto", "gimbal", "camera"];
+pub const SUPPORTED_COMMAND_KINDS: [&str; 8] = [
+    "rtl",
+    "takeoff",
+    "land",
+    "goto",
+    "gimbal",
+    "camera",
+    "mission",
+    "mission_stop",
+];
 
 /// 指令状态机取值（service 与 adapter 共用，避免两侧字符串不一致）。
 pub mod status {
@@ -55,6 +63,12 @@ mod tests {
         assert!(Command::is_supported_kind("rtl"));
         assert!(Command::is_supported_kind("takeoff"));
         assert!(Command::is_supported_kind("camera"));
+    }
+
+    #[test]
+    fn mission_kinds_are_supported() {
+        assert!(Command::is_supported_kind("mission"));
+        assert!(Command::is_supported_kind("mission_stop"));
     }
 
     #[test]

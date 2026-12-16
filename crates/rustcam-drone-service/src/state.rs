@@ -349,6 +349,28 @@ pub struct ActiveMission {
     pub waypoints: Vec<(f64, f64, f64)>,
     /// 预计结束时间；过期后自动从活动任务表清理。
     pub end_ms: i64,
+    /// 任务阶段：uploading / running / completed / aborted。
+    pub phase: String,
+    /// 当前航点序号与总航点数。
+    pub seq: u16,
+    pub total: u16,
+    /// 任务来源：route / manual。
+    pub source: String,
+}
+
+impl ActiveMission {
+    /// A mission reserved for a route about to be uploaded.
+    pub fn new(route_id: String, waypoints: Vec<(f64, f64, f64)>, end_ms: i64) -> ActiveMission {
+        ActiveMission {
+            route_id,
+            waypoints,
+            end_ms,
+            phase: "uploading".into(),
+            seq: 0,
+            total: 0,
+            source: "route".into(),
+        }
+    }
 }
 
 #[derive(Clone)]

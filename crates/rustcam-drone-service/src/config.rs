@@ -42,6 +42,9 @@ fn default_log_dir() -> String {
 fn default_log_level() -> String {
     "info".into()
 }
+fn default_mission_enabled() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct DroneConfig {
@@ -97,6 +100,9 @@ pub struct DroneConfig {
     /// 日志级别（默认 `info`）。
     #[serde(default = "default_log_level")]
     pub log_level: String,
+    /// 航线执行是否走飞控 mission 模式（关闭则退回服务端串行 goto）。
+    #[serde(default = "default_mission_enabled")]
+    pub mission_enabled: bool,
 }
 
 impl Default for DroneConfig {
@@ -120,6 +126,7 @@ impl Default for DroneConfig {
             signing_master_key: None,
             log_dir: default_log_dir(),
             log_level: default_log_level(),
+            mission_enabled: default_mission_enabled(),
         }
     }
 }
@@ -175,6 +182,9 @@ impl DroneConfig {
                 self.log_level = v;
             }
         }
+        if let Ok(v) = std::env::var("DRONE_MISSION_ENABLED") {
+            self.mission_enabled = matches!(v.as_str(), "1" | "true" | "yes");
+        }
     }
 
     /// 校验配置；主密钥格式错误时直接拒绝启动。
@@ -226,9 +236,8 @@ mod tests {
 
     #[test]
     fn log_settings_can_be_overridden() {
-        let cfg = DroneConfig::from_toml_str(
-            "log_dir = \"/var/log/rustcam\"\nlog_level = \"debug\"\n",
-        );
+        let cfg =
+            DroneConfig::from_toml_str("log_dir = \"/var/log/rustcam\"\nlog_level = \"debug\"\n");
         assert_eq!(cfg.log_dir, "/var/log/rustcam");
         assert_eq!(cfg.log_level, "debug");
     }

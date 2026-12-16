@@ -67,7 +67,7 @@
               />
             </el-select>
           </el-form-item>
-          <el-form-item label="高度范围（米）">
+          <el-form-item label="高度范围（米，相对起飞点）">
             <div class="alt-row">
               <el-input-number v-model="form.min_alt" :min="0" :max="1000" controls-position="right" />
               <span>—</span>

@@ -114,6 +114,24 @@ pub fn validate_params(cmd: &proto::Command) -> Result<(), String> {
             }
             Ok(())
         }
+        "mission" => {
+            let Some(raw) = cmd.params.get("mission") else {
+                return Err("mission 参数缺失".into());
+            };
+            rustcam_drone_core::mission::MissionPlan::from_json(raw)?;
+            Ok(())
+        }
+        "mission_stop" => {
+            let action = cmd
+                .params
+                .get("action")
+                .map(|v| v.trim().to_ascii_lowercase())
+                .unwrap_or_else(|| "hold".into());
+            if !MISSION_STOP_ACTIONS.contains(&action.as_str()) {
+                return Err(format!("unsupported mission_stop action `{action}`"));
+            }
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
@@ -122,6 +140,8 @@ pub fn validate_params(cmd: &proto::Command) -> Result<(), String> {
 pub const DEFAULT_ALT_M: f64 = 30.0;
 /// 相机动作白名单。
 pub const CAMERA_ACTIONS: &[&str] = &["start", "stop", "photo", "video_start", "video_stop"];
+/// 任务中止后的动作：悬停 / 返航 / 降落。
+pub const MISSION_STOP_ACTIONS: &[&str] = &["hold", "rtl", "land"];
 
 fn check_alt(alt: f64) -> Result<(), String> {
     if !(0.0..=500.0).contains(&alt) {
@@ -233,6 +253,24 @@ async fn submit_inner(
         return reply(&cmd, status::REJECTED, 400, e);
     }
 
+    // 任务在飞时不允许手动定点：飞控处于 mission 模式，手动指令会被任务覆盖。
+    if cmd.r#type == "goto" {
+        let active = state
+            .active_missions
+            .get(&cmd.drone_tag)
+            .map(|mission| (mission.route_id.clone(), mission.phase.clone()));
+        if let Some((route_id, phase)) = active {
+            if phase == "running" || phase == "uploading" {
+                let e = format!(
+                    "无人机 `{}` 正在执行航线 `{route_id}`，请先停止任务或等待完成后再定点飞行",
+                    cmd.drone_tag
+                );
+                audit_command(state, &cmd, "rejected", &e).await;
+                return reply(&cmd, status::REJECTED, 409, e);
+            }
+        }
+    }
+
     if let Some(existing) = state.commands.get(&cmd.cmd_id) {
         return proto::CommandReply {
             cmd_id: existing.cmd_id.clone(),
@@ -295,23 +333,6 @@ async fn submit_inner(
     }
 
     if cmd.r#type == "goto" {
-        // A manual goto inside an active route mission would be overwritten by the
-        // route's next waypoint. Route-internal commands are told apart by the
-        // `{route_id}-` cmd_id prefix set in `admin::build_goto`.
-        let active_route = state
-            .active_missions
-            .get(&cmd.drone_tag)
-            .map(|mission| mission.route_id.clone());
-        if let Some(route_id) = active_route {
-            if !cmd.cmd_id.starts_with(&format!("{route_id}-")) {
-                let e = format!(
-                    "无人机 `{}` 正在执行航线 `{route_id}`，请先返航或等待任务完成后再定点飞行",
-                    cmd.drone_tag
-                );
-                audit_command(state, &cmd, "rejected", &e).await;
-                return reply(&cmd, status::REJECTED, 409, e);
-            }
-        }
         // 围栏预检不可绕过：坐标缺失或非法一律拒绝（§6.8 步骤 5、§12.3）。
         let lat = optional_f64(&cmd, "lat").unwrap_or_default();
         let lon = optional_f64(&cmd, "lon").unwrap_or_default();
@@ -974,6 +995,10 @@ mod tests {
                 route_id: "route-9".into(),
                 waypoints: vec![(31.23, 121.47, 30.0)],
                 end_ms: now_ms() + 60_000,
+                phase: "running".into(),
+                seq: 1,
+                total: 3,
+                source: "route".into(),
             },
         );
 
@@ -984,15 +1009,11 @@ mod tests {
         let denied = submit(&state, manual).await;
         assert_eq!(denied.status, status::REJECTED);
         assert_eq!(denied.code, 409);
-        assert!(denied.message.contains("正在执行航线"), "{}", denied.message);
-
-        let mut internal = command("goto");
-        internal.cmd_id = "route-9-6f1d".into();
-        internal.params.insert("lat".into(), "31.23".into());
-        internal.params.insert("lon".into(), "121.47".into());
-        internal.params.insert("alt".into(), "30".into());
-        let allowed = submit(&state, internal).await;
-        assert_eq!(allowed.status, status::SENT, "{}", allowed.message);
+        assert!(
+            denied.message.contains("正在执行航线"),
+            "{}",
+            denied.message
+        );
     }
 
     // ---------- 规则 §6.8 步骤 3 / §12.3：参数范围校验 ----------

@@ -24,6 +24,16 @@ pub enum DroneEvent {
         status: String,
         message: String,
     },
+    /// Progress of a mission running on the flight controller.
+    MissionProgress {
+        drone_tag: String,
+        /// Index of the current mission item.
+        seq: u16,
+        /// Number of mission items.
+        total: u16,
+        /// Phase: uploading / started / waypoint / completed / aborted / failed.
+        phase: String,
+    },
 }
 
 impl DroneEvent {
@@ -33,6 +43,7 @@ impl DroneEvent {
             DroneEvent::Alert { .. } => "alert",
             DroneEvent::Control { .. } => "control",
             DroneEvent::CommandReply { .. } => "command",
+            DroneEvent::MissionProgress { .. } => "mission_progress",
         }
     }
 
@@ -81,6 +92,17 @@ impl DroneEvent {
                 "status": status,
                 "message": message,
             }),
+            DroneEvent::MissionProgress {
+                drone_tag,
+                seq,
+                total,
+                phase,
+            } => serde_json::json!({
+                "drone_tag": drone_tag,
+                "seq": seq,
+                "total": total,
+                "phase": phase,
+            }),
         }
     }
 }
@@ -127,6 +149,21 @@ mod tests {
             .msg_type(),
             "command"
         );
+    }
+
+    #[test]
+    fn mission_progress_has_its_own_msg_type() {
+        let evt = DroneEvent::MissionProgress {
+            drone_tag: "d".into(),
+            seq: 2,
+            total: 5,
+            phase: "waypoint".into(),
+        };
+        assert_eq!(evt.msg_type(), "mission_progress");
+        let v = evt.payload_value();
+        assert_eq!(v["seq"], 2);
+        assert_eq!(v["total"], 5);
+        assert_eq!(v["phase"], "waypoint");
     }
 
     #[test]

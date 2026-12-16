@@ -73,6 +73,7 @@ pub fn event_drone_tag(evt: &DroneEvent) -> Option<&str> {
         DroneEvent::Alert { drone_tag, .. } => Some(drone_tag),
         DroneEvent::Control { drone_tag, .. } => Some(drone_tag),
         DroneEvent::CommandReply { drone_tag, .. } => Some(drone_tag),
+        DroneEvent::MissionProgress { drone_tag, .. } => Some(drone_tag),
     }
 }
 

@@ -240,6 +240,19 @@ async fn handle_device_event(state: &DroneState, event: rustcam_drone_proto::com
             });
             return;
         }
+        // 航线进度：结构化事件，不是告警。
+        "mission_progress" => {
+            if let Some((seq, total, phase)) = parse_mission_progress(&event.detail) {
+                crate::mission::on_progress(state, &event.drone_tag, seq, total, &phase).await;
+                let _ = state.event_tx.send(DroneEvent::MissionProgress {
+                    drone_tag: event.drone_tag,
+                    seq,
+                    total,
+                    phase,
+                });
+            }
+            return;
+        }
         _ => {}
     }
 
@@ -263,6 +276,15 @@ async fn handle_device_event(state: &DroneState, event: rustcam_drone_proto::com
         level: level.to_string(),
         message: event.detail,
     });
+}
+
+/// Parse the adapter's `seq/total/phase` mission progress detail.
+fn parse_mission_progress(detail: &str) -> Option<(u16, u16, String)> {
+    let mut parts = detail.split('/');
+    let seq = parts.next()?.parse().ok()?;
+    let total = parts.next()?.parse().ok()?;
+    let phase = parts.next()?.to_string();
+    Some((seq, total, phase))
 }
 
 #[cfg(test)]
@@ -641,6 +663,43 @@ mod tests {
                 assert_eq!(level, "error");
             }
             other => panic!("expected Alert, got {other:?}"),
+        }
+    }
+
+    /// 航线进度事件要变成结构化的 MissionProgress，而不是告警。
+    #[tokio::test]
+    async fn mission_progress_becomes_a_structured_event() {
+        let state = DroneState::new(DroneConfig::default());
+        let mut events = state.event_tx.subscribe();
+
+        handle_device_event(
+            &state,
+            proto::DeviceEvent {
+                drone_tag: "drone-001".into(),
+                r#type: "mission_progress".into(),
+                detail: "2/5/waypoint".into(),
+                ts_ms: 1,
+            },
+        )
+        .await;
+
+        let event = tokio::time::timeout(std::time::Duration::from_secs(2), events.recv())
+            .await
+            .expect("应产生进度事件")
+            .expect("事件通道");
+        match event {
+            rustcam_drone_core::event::DroneEvent::MissionProgress {
+                drone_tag,
+                seq,
+                total,
+                phase,
+            } => {
+                assert_eq!(drone_tag, "drone-001");
+                assert_eq!(seq, 2);
+                assert_eq!(total, 5);
+                assert_eq!(phase, "waypoint");
+            }
+            other => panic!("expected MissionProgress, got {other:?}"),
         }
     }
 

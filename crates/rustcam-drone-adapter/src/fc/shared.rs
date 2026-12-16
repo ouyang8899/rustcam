@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::Duration;
 
 use ::mavlink::dialects::ardupilotmega::MavMessage;
-use ::mavlink::{MavHeader};
+use ::mavlink::MavHeader;
 use rustcam_drone_fc::link::LinkConfig;
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
@@ -61,7 +61,10 @@ impl SharedStreams {
         &self,
         sysid: u8,
         link: &LinkConfig,
-    ) -> (mpsc::UnboundedReceiver<(MavHeader, MavMessage)>, RouteSender) {
+    ) -> (
+        mpsc::UnboundedReceiver<(MavHeader, MavMessage)>,
+        RouteSender,
+    ) {
         let (tx, rx) = mpsc::unbounded_channel();
         self.routes
             .write()
@@ -101,10 +104,7 @@ impl SharedStreams {
     }
 
     pub(super) fn subscriber_count(&self) -> usize {
-        self.routes
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .len()
+        self.routes.read().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     pub(super) fn protocol_for(&self, sysid: u8) -> Option<FrameProtocol> {
@@ -190,7 +190,10 @@ impl SharedEndpoint {
         &self,
         sysid: u8,
         link: &LinkConfig,
-    ) -> (mpsc::UnboundedReceiver<(MavHeader, MavMessage)>, RouteSender) {
+    ) -> (
+        mpsc::UnboundedReceiver<(MavHeader, MavMessage)>,
+        RouteSender,
+    ) {
         self.streams.subscribe(sysid, link)
     }
 
@@ -328,7 +331,8 @@ impl EndpointRegistry {
                 }
             }
         }
-        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("failed to bind shared tcp endpoint {target}")))
+        Err(last_err
+            .unwrap_or_else(|| anyhow::anyhow!("failed to bind shared tcp endpoint {target}")))
     }
 }
 
@@ -466,8 +470,8 @@ pub(super) fn parse_frame(buf: &[u8], streams: &SharedStreams) -> ParseOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ::mavlink::dialects::ardupilotmega::{HEARTBEAT_DATA, MavAutopilot, MavModeFlag, MavType};
-    use ::mavlink::{MavlinkVersion, SigningConfig, SigningData, MAVLinkV2MessageRaw};
+    use ::mavlink::dialects::ardupilotmega::{MavAutopilot, MavModeFlag, MavType, HEARTBEAT_DATA};
+    use ::mavlink::{MAVLinkV2MessageRaw, MavlinkVersion, SigningConfig, SigningData};
     use rustcam_drone_fc::link::SigningProfile;
 
     fn heartbeat() -> MavMessage {
@@ -516,7 +520,9 @@ mod tests {
 
     #[tokio::test]
     async fn routes_frames_by_system_id() {
-        let endpoint = SharedEndpoint::bind("test".into(), "127.0.0.1:0").await.unwrap();
+        let endpoint = SharedEndpoint::bind("test".into(), "127.0.0.1:0")
+            .await
+            .unwrap();
         let server = endpoint.local_addr().unwrap();
 
         let (mut rx1, _h1) = endpoint.subscribe(1, &LinkConfig::default());
@@ -544,7 +550,9 @@ mod tests {
 
     #[tokio::test]
     async fn routes_all_adjacent_frames_in_one_datagram() {
-        let endpoint = SharedEndpoint::bind("test".into(), "127.0.0.1:0").await.unwrap();
+        let endpoint = SharedEndpoint::bind("test".into(), "127.0.0.1:0")
+            .await
+            .unwrap();
         let server = endpoint.local_addr().unwrap();
 
         let (mut rx1, _h1) = endpoint.subscribe(1, &LinkConfig::default());
@@ -569,7 +577,9 @@ mod tests {
 
     #[tokio::test]
     async fn buffers_a_frame_split_across_datagrams() {
-        let endpoint = SharedEndpoint::bind("test".into(), "127.0.0.1:0").await.unwrap();
+        let endpoint = SharedEndpoint::bind("test".into(), "127.0.0.1:0")
+            .await
+            .unwrap();
         let server = endpoint.local_addr().unwrap();
 
         let (mut rx, _h) = endpoint.subscribe(1, &LinkConfig::default());
@@ -590,7 +600,9 @@ mod tests {
 
     #[tokio::test]
     async fn sends_only_to_the_target_peer() {
-        let endpoint = SharedEndpoint::bind("test".into(), "127.0.0.1:0").await.unwrap();
+        let endpoint = SharedEndpoint::bind("test".into(), "127.0.0.1:0")
+            .await
+            .unwrap();
         let server = endpoint.local_addr().unwrap();
 
         let (mut rx1, _h1) = endpoint.subscribe(1, &LinkConfig::default());
@@ -612,14 +624,17 @@ mod tests {
         let (frame_header, _) = frame::decode_unsigned(&buf[..len]).expect("valid frame");
         assert_eq!(frame_header.system_id, 255);
 
-        let received = tokio::time::timeout(Duration::from_millis(300), fc2.recv_from(&mut buf)).await;
+        let received =
+            tokio::time::timeout(Duration::from_millis(300), fc2.recv_from(&mut buf)).await;
         assert!(received.is_err(), "fc2 must not receive fc1's command");
     }
 
     /// 出站序号按无人机（流）各自计数：发往 A 的帧不应推进 B 的 seq。
     #[tokio::test]
     async fn outbound_sequence_is_per_drone() {
-        let endpoint = SharedEndpoint::bind("test".into(), "127.0.0.1:0").await.unwrap();
+        let endpoint = SharedEndpoint::bind("test".into(), "127.0.0.1:0")
+            .await
+            .unwrap();
         let server = endpoint.local_addr().unwrap();
 
         let (mut rx1, _h1) = endpoint.subscribe(1, &LinkConfig::default());
@@ -649,7 +664,9 @@ mod tests {
 
     #[tokio::test]
     async fn endpoint_closes_when_last_subscriber_leaves() {
-        let endpoint = SharedEndpoint::bind("test".into(), "127.0.0.1:0").await.unwrap();
+        let endpoint = SharedEndpoint::bind("test".into(), "127.0.0.1:0")
+            .await
+            .unwrap();
         let (_rx, handle) = endpoint.subscribe(7, &LinkConfig::default());
         assert_eq!(endpoint.subscriber_count(), 1);
         endpoint.release(7, &handle);
@@ -659,7 +676,9 @@ mod tests {
 
     #[tokio::test]
     async fn release_keeps_newer_subscription() {
-        let endpoint = SharedEndpoint::bind("test".into(), "127.0.0.1:0").await.unwrap();
+        let endpoint = SharedEndpoint::bind("test".into(), "127.0.0.1:0")
+            .await
+            .unwrap();
         let (_old_rx, old_handle) = endpoint.subscribe(3, &LinkConfig::default());
         let (_new_rx, _new_handle) = endpoint.subscribe(3, &LinkConfig::default());
         endpoint.release(3, &old_handle);
@@ -703,7 +722,9 @@ mod tests {
     /// 换密钥后就地生效：同一条流不必重建。
     #[tokio::test]
     async fn stream_protocol_can_be_replaced_in_place() {
-        let endpoint = SharedEndpoint::bind("test".into(), "127.0.0.1:0").await.unwrap();
+        let endpoint = SharedEndpoint::bind("test".into(), "127.0.0.1:0")
+            .await
+            .unwrap();
         let link = LinkConfig {
             version: Some(MavlinkVersion::V2),
             signing: Some(SigningProfile {
@@ -728,16 +749,15 @@ mod tests {
                 allow_unsigned: false,
             }),
         );
-        let updated = endpoint
-            .streams
-            .protocol_for(1)
-            .expect("stream state");
+        let updated = endpoint.streams.protocol_for(1).expect("stream state");
         assert!(updated.decode(&signed_bytes).is_none());
     }
 
     #[tokio::test]
     async fn shared_endpoint_sends_mavlink1_when_pinned() {
-        let endpoint = SharedEndpoint::bind("test".into(), "127.0.0.1:0").await.unwrap();
+        let endpoint = SharedEndpoint::bind("test".into(), "127.0.0.1:0")
+            .await
+            .unwrap();
         let server = endpoint.local_addr().unwrap();
         let link = LinkConfig {
             version: Some(MavlinkVersion::V1),
@@ -762,7 +782,9 @@ mod tests {
 
     #[tokio::test]
     async fn shared_endpoint_signs_outbound_frames() {
-        let endpoint = SharedEndpoint::bind("test".into(), "127.0.0.1:0").await.unwrap();
+        let endpoint = SharedEndpoint::bind("test".into(), "127.0.0.1:0")
+            .await
+            .unwrap();
         let server = endpoint.local_addr().unwrap();
         let key = [5u8; 32];
         let link = LinkConfig {

@@ -8,11 +8,12 @@ use std::time::Duration;
 
 use ::mavlink::dialects::ardupilotmega::{
     GpsFixType, MavBatteryFunction, MavBatteryType, MavCmd, MavFrame, MavLandedState, MavMessage,
-    MavModeFlag, MavParamType, MavProtocolCapability, MavResult, MavSeverity, MavState,
-    MavSysStatusSensor, ATTITUDE_DATA, ATTITUDE_QUATERNION_DATA, BATTERY_STATUS_DATA,
+    MavMissionResult, MavModeFlag, MavParamType, MavProtocolCapability, MavResult, MavSeverity,
+    MavState, MavSysStatusSensor, ATTITUDE_DATA, ATTITUDE_QUATERNION_DATA, BATTERY_STATUS_DATA,
     COMMAND_ACK_DATA, EXTENDED_SYS_STATE_DATA, GLOBAL_POSITION_INT_DATA, GPS_RAW_INT_DATA,
-    HEARTBEAT_DATA, HOME_POSITION_DATA, PARAM_VALUE_DATA, RADIO_STATUS_DATA, STATUSTEXT_DATA,
-    SYS_STATUS_DATA, VFR_HUD_DATA,
+    HEARTBEAT_DATA, HOME_POSITION_DATA, MISSION_ACK_DATA, MISSION_CURRENT_DATA,
+    MISSION_ITEM_REACHED_DATA, MISSION_REQUEST_INT_DATA, PARAM_VALUE_DATA, RADIO_STATUS_DATA,
+    STATUSTEXT_DATA, SYS_STATUS_DATA, VFR_HUD_DATA,
 };
 use ::mavlink::MavHeader;
 use ::mavlink::{connect_async, AsyncConnection, AsyncMavConnection};
@@ -21,7 +22,12 @@ use crate::dynamics::MotionLimits;
 use crate::profile::Autopilot;
 use crate::SimulatorOptions;
 use rustcam_drone_fc::preflight::{FlightContext, PreflightRules};
-use rustcam_drone_fc::profile::{PX4_MAIN_MODE_MANUAL, PX4_MAIN_MODE_RATTITUDE};
+use rustcam_drone_fc::profile::{
+    PX4_MAIN_MODE_AUTO, PX4_MAIN_MODE_MANUAL, PX4_MAIN_MODE_RATTITUDE, PX4_SUB_MODE_AUTO_MISSION,
+};
+
+/// ArduPilot `AUTO` mode value for a multirotor.
+const ARDUPILOT_AUTO_MODE: u32 = 3;
 
 /// Simulation tick period, in seconds.
 pub const TICK_SECS: f64 = 0.1;
@@ -38,6 +44,7 @@ pub enum Phase {
     Land,
     Rtl,
     Hover,
+    Mission,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -45,6 +52,16 @@ pub struct Target {
     pub lat: f64,
     pub lon: f64,
     pub alt: f64,
+}
+
+/// One uploaded mission item.
+#[derive(Debug, Clone, Copy)]
+pub struct SimMissionItem {
+    pub command: MavCmd,
+    pub lat: f64,
+    pub lon: f64,
+    pub alt: f64,
+    pub hold_sec: f64,
 }
 
 pub struct Vehicle {
@@ -85,6 +102,12 @@ pub struct Vehicle {
     battery_drain: f64,
     /// Onboard parameters addressed by PARAM_REQUEST_READ / PARAM_SET.
     params: [f32; 8],
+    /// Mission items uploaded by the ground station.
+    mission_items: Vec<SimMissionItem>,
+    /// Number of mission items the ground station announced.
+    mission_expected: u16,
+    /// Index of the mission item the vehicle is flying.
+    mission_index: usize,
     /// Messages produced by incoming requests, drained and sent by the link.
     outbox: Vec<MavMessage>,
 }
@@ -125,6 +148,9 @@ impl Vehicle {
             link_drop_at: None,
             battery_drain: 0.02,
             params: [0.0; 8],
+            mission_items: Vec::new(),
+            mission_expected: 0,
+            mission_index: 0,
             outbox: Vec::new(),
         }
     }
@@ -141,6 +167,18 @@ impl Vehicle {
 
     fn set_px4_mode(&mut self, main: u32, sub: u32) {
         self.custom_mode = ((sub & 0xFF) << 24) | ((main & 0xFF) << 16);
+        if main == PX4_MAIN_MODE_AUTO && sub == PX4_SUB_MODE_AUTO_MISSION {
+            self.start_mission();
+        }
+    }
+
+    /// The mission mode starts the uploaded mission, also when the vehicle is
+    /// already airborne.
+    fn start_mission(&mut self) {
+        if self.mission_expected > 0 && self.mission_items.len() as u16 == self.mission_expected {
+            self.phase = Phase::Mission;
+            self.mission_index = 0;
+        }
     }
 
     fn set_guided(&mut self) {
@@ -148,6 +186,16 @@ impl Vehicle {
             Autopilot::Px4 => self.set_px4_mode(4, 3), // AUTO.LOITER
             Autopilot::ArduPilot => self.custom_mode = 4,
         }
+    }
+
+    /// Ask the ground station for one mission item.
+    fn request_mission_item(&mut self, seq: u16) {
+        self.outbox
+            .push(MavMessage::MISSION_REQUEST_INT(MISSION_REQUEST_INT_DATA {
+                target_system: 1,
+                target_component: 1,
+                seq,
+            }));
     }
 
     pub fn heartbeat(&self) -> MavMessage {
@@ -330,8 +378,16 @@ impl Vehicle {
                 self.alt += 2.0 * dt;
                 if self.alt >= self.takeoff_alt {
                     self.alt = self.takeoff_alt;
-                    self.phase = Phase::Hover;
+                    // A take-off inside a mission continues with the next item.
+                    self.phase = if self.mission_expected > 0 {
+                        Phase::Mission
+                    } else {
+                        Phase::Hover
+                    };
                 }
+            }
+            Phase::Mission => {
+                self.step_mission(dt);
             }
             Phase::GoTo => {
                 if let Some(t) = self.target {
@@ -364,6 +420,54 @@ impl Vehicle {
                 }
             }
         }
+    }
+
+    /// Fly the current mission item and advance when it is done.
+    fn step_mission(&mut self, dt: f64) {
+        let Some(item) = self.mission_items.get(self.mission_index).copied() else {
+            self.phase = Phase::Hover;
+            return;
+        };
+        match item.command {
+            MavCmd::MAV_CMD_NAV_TAKEOFF => {
+                self.takeoff_alt = self.home_alt + item.alt;
+                self.phase = Phase::Takeoff;
+                self.mission_index += 1;
+            }
+            MavCmd::MAV_CMD_NAV_WAYPOINT => {
+                let target = Target {
+                    lat: item.lat,
+                    lon: item.lon,
+                    alt: self.home_alt + item.alt,
+                };
+                if self.move_towards(target, 8.0, dt) {
+                    self.outbox.push(MavMessage::MISSION_ITEM_REACHED(
+                        MISSION_ITEM_REACHED_DATA {
+                            seq: self.mission_index as u16,
+                        },
+                    ));
+                    self.mission_index += 1;
+                    if self.mission_index as u16 >= self.mission_expected {
+                        self.phase = Phase::Hover;
+                    }
+                }
+            }
+            MavCmd::MAV_CMD_NAV_RETURN_TO_LAUNCH => {
+                self.phase = Phase::Rtl;
+                self.mission_index += 1;
+            }
+            MavCmd::MAV_CMD_NAV_LAND => {
+                self.phase = Phase::Land;
+                self.mission_index += 1;
+            }
+            _ => {
+                self.mission_index += 1;
+            }
+        }
+        self.outbox
+            .push(MavMessage::MISSION_CURRENT(MISSION_CURRENT_DATA {
+                seq: self.mission_index as u16,
+            }));
     }
 
     /// Apply the configured fault injection schedule.
@@ -430,6 +534,36 @@ impl Vehicle {
                     });
                     self.phase = Phase::GoTo;
                     self.set_guided();
+                }
+                None
+            }
+            MavMessage::MISSION_COUNT(count) => {
+                // The ground station announces how many items it will upload:
+                // the flight controller asks for them one by one.
+                self.mission_items.clear();
+                self.mission_expected = count.count;
+                if count.count > 0 {
+                    self.request_mission_item(0);
+                }
+                None
+            }
+            MavMessage::MISSION_ITEM_INT(item) => {
+                self.mission_items.push(SimMissionItem {
+                    command: item.command,
+                    lat: item.x as f64 / 1e7,
+                    lon: item.y as f64 / 1e7,
+                    alt: item.z as f64,
+                    hold_sec: item.param3 as f64,
+                });
+                let next = self.mission_items.len() as u16;
+                if next < self.mission_expected {
+                    self.request_mission_item(next);
+                } else {
+                    self.outbox.push(MavMessage::MISSION_ACK(MISSION_ACK_DATA {
+                        target_system: 1,
+                        target_component: 1,
+                        mavtype: MavMissionResult::MAV_MISSION_ACCEPTED,
+                    }));
                 }
                 None
             }
@@ -592,6 +726,9 @@ impl Vehicle {
                         if custom > 0 {
                             self.custom_mode = custom;
                         }
+                        if custom == ARDUPILOT_AUTO_MODE {
+                            self.start_mission();
+                        }
                     }
                 }
                 MavResult::MAV_RESULT_ACCEPTED
@@ -665,7 +802,8 @@ async fn run_once(options: &SimulatorOptions) -> anyhow::Result<()> {
     let mut conn = connect_async::<MavMessage>(&options.addr)
         .await
         .map_err(|e| anyhow::anyhow!("connect {} failed: {e}", options.addr))?;
-    crate::link::apply_link_config(&mut conn, &options.link);    let home_alt = options
+    crate::link::apply_link_config(&mut conn, &options.link);
+    let home_alt = options
         .scenario
         .as_ref()
         .map(|s| s.position.home_alt)
@@ -753,11 +891,20 @@ async fn run_once(options: &SimulatorOptions) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ::mavlink::dialects::ardupilotmega::{PARAM_REQUEST_READ_DATA, PARAM_SET_DATA};
+    use ::mavlink::dialects::ardupilotmega::{
+        MISSION_COUNT_DATA, MISSION_ITEM_INT_DATA, PARAM_REQUEST_READ_DATA, PARAM_SET_DATA,
+    };
 
     #[test]
     fn takeoff_climbs_and_hovers() {
-        let mut v = Vehicle::new(Autopilot::Px4, 31.0, 121.0, DEFAULT_UID, 30.0, MotionLimits::default());
+        let mut v = Vehicle::new(
+            Autopilot::Px4,
+            31.0,
+            121.0,
+            DEFAULT_UID,
+            30.0,
+            MotionLimits::default(),
+        );
         v.takeoff_alt = v.home_alt + 5.0;
         v.phase = Phase::Takeoff;
         for _ in 0..100 {
@@ -769,7 +916,14 @@ mod tests {
 
     #[test]
     fn goto_moves_towards_target() {
-        let mut v = Vehicle::new(Autopilot::ArduPilot, 31.0, 121.0, DEFAULT_UID, 30.0, MotionLimits::default());
+        let mut v = Vehicle::new(
+            Autopilot::ArduPilot,
+            31.0,
+            121.0,
+            DEFAULT_UID,
+            30.0,
+            MotionLimits::default(),
+        );
         v.target = Some(Target {
             lat: 31.001,
             lon: 121.001,
@@ -789,7 +943,14 @@ mod tests {
 
     #[test]
     fn land_disarms_at_home_alt() {
-        let mut v = Vehicle::new(Autopilot::Px4, 31.0, 121.0, DEFAULT_UID, 30.0, MotionLimits::default());
+        let mut v = Vehicle::new(
+            Autopilot::Px4,
+            31.0,
+            121.0,
+            DEFAULT_UID,
+            30.0,
+            MotionLimits::default(),
+        );
         v.armed = true;
         v.alt = v.home_alt + 3.0;
         v.phase = Phase::Land;
@@ -802,8 +963,131 @@ mod tests {
     }
 
     #[test]
+    fn mission_upload_answers_requests_and_acks() {
+        let mut v = Vehicle::new(
+            Autopilot::Px4,
+            31.0,
+            121.0,
+            DEFAULT_UID,
+            30.0,
+            MotionLimits::default(),
+        );
+        v.on_message(MavMessage::MISSION_COUNT(MISSION_COUNT_DATA {
+            count: 2,
+            target_system: 1,
+            target_component: 1,
+        }));
+        // The flight controller asks for the first item.
+        assert!(matches!(
+            v.outbox
+                .iter()
+                .find(|m| matches!(m, MavMessage::MISSION_REQUEST_INT(_))),
+            Some(MavMessage::MISSION_REQUEST_INT(r)) if r.seq == 0
+        ));
+        v.outbox.clear();
+        v.on_message(MavMessage::MISSION_ITEM_INT(MISSION_ITEM_INT_DATA {
+            seq: 0,
+            command: MavCmd::MAV_CMD_NAV_WAYPOINT,
+            frame: MavFrame::MAV_FRAME_GLOBAL_RELATIVE_ALT_INT,
+            x: (31.2304 * 1e7) as i32,
+            y: (121.4737 * 1e7) as i32,
+            z: 30.0,
+            autocontinue: 1,
+            ..Default::default()
+        }));
+        assert!(matches!(
+            v.outbox
+                .iter()
+                .find(|m| matches!(m, MavMessage::MISSION_REQUEST_INT(_))),
+            Some(MavMessage::MISSION_REQUEST_INT(r)) if r.seq == 1
+        ));
+    }
+
+    #[test]
+    fn mission_mode_starts_an_uploaded_mission_in_the_air() {
+        let mut v = Vehicle::new(
+            Autopilot::Px4,
+            31.0,
+            121.0,
+            DEFAULT_UID,
+            30.0,
+            MotionLimits::default(),
+        );
+        v.armed = true;
+        v.alt = v.home_alt + 30.0;
+        v.mission_items = vec![SimMissionItem {
+            command: MavCmd::MAV_CMD_NAV_WAYPOINT,
+            lat: 31.0005,
+            lon: 121.0010,
+            alt: 30.0,
+            hold_sec: 0.0,
+        }];
+        v.mission_expected = 1;
+        assert!(!matches!(v.phase, Phase::Mission));
+
+        v.set_px4_mode(PX4_MAIN_MODE_AUTO, PX4_SUB_MODE_AUTO_MISSION);
+        assert!(
+            matches!(v.phase, Phase::Mission),
+            "the mission mode must start the uploaded mission"
+        );
+    }
+
+    #[test]
+    fn mission_flies_waypoints_in_order() {
+        let mut v = Vehicle::new(
+            Autopilot::Px4,
+            31.0,
+            121.0,
+            DEFAULT_UID,
+            30.0,
+            MotionLimits::default(),
+        );
+        v.armed = true;
+        v.alt = v.home_alt + 30.0;
+        v.mission_items = vec![
+            SimMissionItem {
+                command: MavCmd::MAV_CMD_NAV_WAYPOINT,
+                lat: 31.0005,
+                lon: 121.0010,
+                alt: 30.0,
+                hold_sec: 0.0,
+            },
+            SimMissionItem {
+                command: MavCmd::MAV_CMD_NAV_WAYPOINT,
+                lat: 31.0010,
+                lon: 121.0015,
+                alt: 30.0,
+                hold_sec: 0.0,
+            },
+        ];
+        v.mission_expected = 2;
+        v.phase = Phase::Mission;
+        v.mission_index = 0;
+
+        for _ in 0..4000 {
+            v.step(0.1);
+            if v.mission_index >= 2 {
+                break;
+            }
+        }
+
+        assert_eq!(v.mission_index, 2, "should have reached the last waypoint");
+        assert!(v
+            .outbox
+            .iter()
+            .any(|m| matches!(m, MavMessage::MISSION_ITEM_REACHED(_))));
+    }
+
+    #[test]
     fn autopilot_version_message_carries_uid() {
-        let v = Vehicle::new(Autopilot::Px4, 31.0, 121.0, 0x0011_2233_4455_6677, 30.0, MotionLimits::default());
+        let v = Vehicle::new(
+            Autopilot::Px4,
+            31.0,
+            121.0,
+            0x0011_2233_4455_6677,
+            30.0,
+            MotionLimits::default(),
+        );
         match v.autopilot_version() {
             MavMessage::AUTOPILOT_VERSION(ver) => {
                 assert_eq!(ver.uid, 0x0011_2233_4455_6677);
@@ -814,7 +1098,14 @@ mod tests {
 
     #[test]
     fn autopilot_version_request_asks_for_version_reply() {
-        let mut v = Vehicle::new(Autopilot::Px4, 31.0, 121.0, 0x0011_2233_4455_6677, 30.0, MotionLimits::default());
+        let mut v = Vehicle::new(
+            Autopilot::Px4,
+            31.0,
+            121.0,
+            0x0011_2233_4455_6677,
+            30.0,
+            MotionLimits::default(),
+        );
         assert!(!v.version_requested);
         v.on_message(MavMessage::AUTOPILOT_VERSION_REQUEST(
             ::mavlink::dialects::ardupilotmega::AUTOPILOT_VERSION_REQUEST_DATA {
@@ -827,7 +1118,14 @@ mod tests {
 
     #[test]
     fn commands_update_state_and_ack() {
-        let mut v = Vehicle::new(Autopilot::Px4, 31.0, 121.0, DEFAULT_UID, 30.0, MotionLimits::default());
+        let mut v = Vehicle::new(
+            Autopilot::Px4,
+            31.0,
+            121.0,
+            DEFAULT_UID,
+            30.0,
+            MotionLimits::default(),
+        );
         // A vehicle has to be armed before it can take off.
         let (_, arm_result) = v.on_message(arm_command()).unwrap();
         assert_eq!(arm_result, MavResult::MAV_RESULT_ACCEPTED);

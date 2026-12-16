@@ -8,6 +8,8 @@ default_command_timeout_sec = 30
 require_control = true
 # 航线未显式配置结束动作时的默认值：hold / rtl / land。
 route_default_end_action = "hold"
+# 航线执行是否走飞控 mission 模式；关闭则退回服务端串行 goto。
+mission_enabled = true
 state_file = "drone-state.json"
 redis_url = "redis://127.0.0.1:6379"
 database_url = "postgres://postgres:123456@192.168.1.7:5435/rustcam"

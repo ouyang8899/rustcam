@@ -4,6 +4,7 @@ pub mod hex;
 pub mod keys;
 pub mod logging;
 pub mod metrics;
+pub mod mission;
 pub mod reconnect;
 pub mod telemetry;
 pub mod wire;

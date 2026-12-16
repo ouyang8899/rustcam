@@ -15,11 +15,11 @@ use super::FcLink;
 use tokio::sync::mpsc;
 
 use rustcam_drone_core::command::status;
-use rustcam_drone_fc::components::{ ComponentRole, ComponentTargets };
+use rustcam_drone_fc::components::{ComponentRole, ComponentTargets};
 use rustcam_drone_proto::common as proto;
 
-use super::autopilot::{ ardupilot_guided_mode, AutopilotKind };
-use rustcam_drone_fc::profile::{ vehicle_class, VehicleClass };
+use super::autopilot::{ardupilot_guided_mode, AutopilotKind};
+use rustcam_drone_fc::profile::{vehicle_class, VehicleClass};
 
 const DEFAULT_TAKEOFF_ALT_M: f64 = 10.0;
 const DEFAULT_GOTO_ALT_M: f64 = 30.0;
@@ -53,7 +53,7 @@ pub struct Home {
 
 impl Home {
     /// Height above home converted to AMSL; unchanged when home is unknown.
-    fn amsl(&self, height_above_home: f64) -> f64 {
+    pub fn amsl(&self, height_above_home: f64) -> f64 {
         if self.alt > 0.0 {
             self.alt + height_above_home
         } else {
@@ -325,7 +325,11 @@ fn plan_takeoff(
                 label: "arm",
             });
             steps.push(Step {
-                message: set_mode(target_system, target_component, ardupilot_guided_mode(vehicle_type)),
+                message: set_mode(
+                    target_system,
+                    target_component,
+                    ardupilot_guided_mode(vehicle_type),
+                ),
                 wait_ack: None,
                 label: "ardupilot_mode_guided",
             });
@@ -561,7 +565,7 @@ fn plan_camera(
     })
 }
 
-fn command_long(
+pub fn command_long(
     target_system: u8,
     target_component: u8,
     command: MavCmd,
@@ -654,7 +658,7 @@ fn param_f64(params: &HashMap<String, String>, key: &str) -> Result<Option<f64>,
 // 执行
 // ---------------------------------------------------------------------------
 
-fn reply(
+pub fn reply(
     cmd: &proto::Command,
     status: &str,
     code: i32,

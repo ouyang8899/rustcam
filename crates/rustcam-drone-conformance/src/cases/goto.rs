@@ -45,7 +45,9 @@ async fn run(ctx: &mut Ctx) -> anyhow::Result<Outcome> {
             operator: "conformance".to_string(),
         })
         .await?;
-    if reply.status != "accepted" && reply.status != "succeeded" {
+    // The platform answers a dispatched command with `sent`; the terminal
+    // result arrives later as a command event.
+    if !matches!(reply.status.as_str(), "sent" | "accepted" | "succeeded") {
         anyhow::bail!("goto reply status is `{}`: {}", reply.status, reply.message);
     }
 

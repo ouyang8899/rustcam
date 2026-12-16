@@ -180,6 +180,20 @@
               {{ pickMode ? '取消选点' : '地图选点' }}
             </el-button>
           </div>
+          <div class="cmd-grid">
+            <el-button type="warning" plain :disabled="!canCommand || !missionActive" @click="stopMission">
+              停止任务
+            </el-button>
+          </div>
+          <div class="route-offset-row" v-if="missionActive || mission">
+            <span>任务进度</span>
+            <el-progress
+              style="flex: 1"
+              :percentage="missionPercent"
+              :format="() => (mission ? `${mission.seq}/${mission.total}` : '0/0')"
+            />
+            <span>{{ mission?.phase || '' }}</span>
+          </div>
           <div class="route-offset-row">
             <span>横向偏移</span>
             <el-input-number
@@ -277,6 +291,7 @@ const mapMode = ref('3d')
 const selectedId = ref('')
 const routeId = ref('')
 const pickMode = ref(false)
+const gotoTargetSelected = ref(false)
 const videoOpen = ref(false)
 const videoDroneTag = ref('')
 const gotoForm = reactive({ lat: 31.2304, lon: 121.4737, alt: 30 })
@@ -365,6 +380,7 @@ function telemetryFor(id) {
 
 function select(id) {
   selectedId.value = id
+  gotoTargetSelected.value = false
   const t = telemetryFor(id)
   if (t && t.lat && t.lon) {
     gotoForm.lat = t.lat
@@ -382,8 +398,9 @@ async function loadRoutes(id) {
   } catch (e) {
     return
   }
+  // 航线必须显式选择：自动选中会让「未选航线」分支永远不成立。
   if (!store.routes.some((r) => r.id === routeId.value)) {
-    routeId.value = store.routes[0]?.id || ''
+    routeId.value = ''
   }
 }
 
@@ -441,6 +458,7 @@ function onMapClick({ lon, lat }) {
   if (!pickMode.value) return
   gotoForm.lon = Number(lon.toFixed(6))
   gotoForm.lat = Number(lat.toFixed(6))
+  gotoTargetSelected.value = true
   pickMode.value = false
   toast.success('目标点已选择')
 }
@@ -494,6 +512,11 @@ function takeoff() {
     executeSelectedRoute({ fromTakeoff: true })
     return
   }
+  if (gotoTargetSelected.value) {
+    // 已选定点目标：先起飞，再飞往该点。
+    takeoffThenGoto()
+    return
+  }
   ElMessageBox.prompt('起飞高度（米，相对 home）', '起飞', {
     inputValue: String(gotoForm.alt || 30),
     inputPattern: /^\d+(\.\d+)?$/,
@@ -501,6 +524,47 @@ function takeoff() {
   }).then(async ({ value }) => {
     await maybeCommand('takeoff', { alt: value }, confirmTextFor('起飞', `起飞到 ${value}m`))
   }).catch(() => {})
+}
+
+async function takeoffThenGoto() {
+  const alt = gotoForm.alt || 30
+  const ok = await maybeCommand(
+    'takeoff',
+    { alt: String(alt) },
+    confirmTextFor('起飞并飞往目标点', `起飞到 ${alt}m 后飞往 ${gotoForm.lat}, ${gotoForm.lon}`),
+  )
+  if (!ok) return
+  await maybeCommand(
+    'goto',
+    { lat: String(gotoForm.lat), lon: String(gotoForm.lon), alt: String(alt) },
+    confirmTextFor('定点飞行', `飞往 ${gotoForm.lat}, ${gotoForm.lon}`),
+  )
+}
+
+const mission = computed(() => store.missions[selectedId.value] || null)
+const missionActive = computed(
+  () => mission.value?.phase === 'running' || mission.value?.phase === 'uploading',
+)
+const missionPercent = computed(() => {
+  const m = mission.value
+  if (!m || !m.total) return 0
+  return Math.min(100, Math.round(((m.seq + 1) / m.total) * 100))
+})
+
+async function stopMission() {
+  const action = await pickStopAction()
+  if (!action) return
+  await maybeCommand('mission_stop', { action }, `确认停止当前任务并执行「${action}」？`)
+}
+
+function pickStopAction() {
+  return ElMessageBox.prompt('停止后动作：hold 悬停 / rtl 返航 / land 降落', '停止任务', {
+    inputValue: 'hold',
+    inputPattern: /^(hold|rtl|land)$/,
+    inputErrorMessage: '只能输入 hold / rtl / land',
+  })
+    .then(({ value }) => value.trim().toLowerCase())
+    .catch(() => null)
 }
 
 function routeAppliesToSelected(r) {

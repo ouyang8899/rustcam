@@ -42,12 +42,7 @@ pub fn contains(fence: &FenceRecord, lat: f64, lon: f64) -> bool {
 
 /// 解析围栏 GeoJSON 为 `geo::MultiPolygon`，并附带 bbox 粗筛框。
 fn parse_multipolygon(fence: &FenceRecord) -> Option<(MultiPolygon<f64>, Rect<f64>)> {
-    let value = fence.geojson.parse::<geojson::GeoJson>().ok()?;
-    let polygons = collect_polygons(&value);
-    if polygons.is_empty() {
-        return None;
-    }
-    let mp = MultiPolygon::new(polygons);
+    let mp = multi_polygon(fence)?;
     let bbox = mp.bounding_rect().unwrap_or_else(|| {
         Rect::new(
             Coord {
@@ -61,6 +56,24 @@ fn parse_multipolygon(fence: &FenceRecord) -> Option<(MultiPolygon<f64>, Rect<f6
         )
     });
     Some((mp, bbox))
+}
+
+/// 围栏 GeoJSON 的多边形集合（不含 bbox 粗筛）；圆形围栏返回 `None`。
+pub fn multi_polygon(fence: &FenceRecord) -> Option<MultiPolygon<f64>> {
+    let value = fence.geojson.parse::<geojson::GeoJson>().ok()?;
+    let polygons = collect_polygons(&value);
+    if polygons.is_empty() {
+        return None;
+    }
+    Some(MultiPolygon::new(polygons))
+}
+
+/// 取 GeoJSON 第一个多边形的外环顶点，`(lon, lat)` 顺序。
+pub(crate) fn ring_of(geojson: &str) -> Option<Vec<(f64, f64)>> {
+    let value = geojson.parse::<geojson::GeoJson>().ok()?;
+    let polygons = collect_polygons(&value);
+    let exterior = polygons.first()?.exterior();
+    Some(exterior.0.iter().map(|c| (c.x, c.y)).collect())
 }
 
 fn collect_polygons(value: &geojson::GeoJson) -> Vec<Polygon<f64>> {
@@ -124,7 +137,7 @@ fn altitude_ok(fence: &FenceRecord, alt: f64) -> bool {
     alt >= min && alt <= max
 }
 
-fn applies(fence: &FenceRecord, drone_tag: &str) -> bool {
+pub(crate) fn applies(fence: &FenceRecord, drone_tag: &str) -> bool {
     if !fence.enabled {
         return false;
     }
@@ -170,12 +183,13 @@ pub fn evaluate(state: &DroneState, telemetry: &Telemetry) {
     }
     let eval_started = std::time::Instant::now();
     let now = chrono::Utc::now().timestamp_millis();
+    let mut abort_mission = false;
     for entry in state.fences.iter() {
         let fence = entry.value();
         if !applies(fence, &telemetry.drone_tag) {
             continue;
         }
-        let breach = is_breach(fence, telemetry.lat, telemetry.lon, telemetry.alt_amsl);
+        let breach = is_breach(fence, telemetry.lat, telemetry.lon, telemetry.rel_alt);
         let key = format!("{}:{}", telemetry.drone_tag, fence.id);
 
         if !breach {
@@ -226,7 +240,7 @@ pub fn evaluate(state: &DroneState, telemetry: &Telemetry) {
 
         let level = breach_level(&fence.rule_type);
         let message = format!(
-            "{} `{}` 越界：({:.6}, {:.6}, {:.1}m)",
+            "{} `{}` 越界：({:.6}, {:.6}, 相对高度 {:.1}m)",
             if normalize_rule(&fence.rule_type) == "work" {
                 "离开允许区"
             } else {
@@ -235,7 +249,7 @@ pub fn evaluate(state: &DroneState, telemetry: &Telemetry) {
             fence.name,
             telemetry.lat,
             telemetry.lon,
-            telemetry.alt_amsl
+            telemetry.rel_alt
         );
         let alert = AlertRecord {
             drone_tag: telemetry.drone_tag.clone(),
@@ -246,7 +260,7 @@ pub fn evaluate(state: &DroneState, telemetry: &Telemetry) {
             // 越界位置：事后追溯要知道在哪越的界。
             lat: Some(telemetry.lat),
             lon: Some(telemetry.lon),
-            alt: Some(telemetry.alt_amsl),
+            alt: Some(telemetry.rel_alt),
         };
         state.push_alert(alert.clone());
         let _ = state.event_tx.send(DroneEvent::Alert {
@@ -267,6 +281,17 @@ pub fn evaluate(state: &DroneState, telemetry: &Telemetry) {
         });
         state.metrics_inc_labeled(names::GEOFENCE_ALERT_TOTAL, &[("level", level)]);
         state.persist();
+        abort_mission = true;
+    }
+    // 越界即中止在飞任务：继续飞只会飞得更远。
+    if abort_mission && state.active_missions.contains_key(&telemetry.drone_tag) {
+        crate::mission::stop_async(
+            state,
+            &telemetry.drone_tag,
+            "rtl",
+            "system",
+            "geofence_breach",
+        );
     }
     state.metrics_set(
         names::GEOFENCE_EVAL_DURATION_SECONDS,
@@ -377,7 +402,7 @@ mod tests {
             ts_ms: 1,
             lat: 31.25,
             lon: 121.45,
-            alt_amsl: 30.0,
+            rel_alt: 30.0,
             ..Default::default()
         };
 
@@ -391,6 +416,29 @@ mod tests {
         evaluate(&state, &telemetry);
         let evt = rx.try_recv().expect("第二个采样应触发告警");
         assert_eq!(evt.msg_type(), "alert");
+    }
+
+    #[test]
+    fn runtime_breach_uses_relative_altitude() {
+        let state = DroneState::new(DroneConfig::default());
+        state.fences.insert("f1".into(), fence("no_fly", SQUARE));
+        let telemetry = Telemetry {
+            drone_tag: "d1".into(),
+            ts_ms: 1,
+            lat: 31.25,
+            lon: 121.45,
+            alt_amsl: 1130.0,
+            rel_alt: 30.0,
+            ..Default::default()
+        };
+
+        let mut rx = state.event_tx.subscribe();
+        evaluate(&state, &telemetry);
+        evaluate(&state, &telemetry);
+        assert!(
+            rx.try_recv().is_ok(),
+            "the fence band must be judged in relative altitude"
+        );
     }
 
     #[test]

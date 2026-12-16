@@ -1,4 +1,4 @@
-//! The case set.
+﻿//! The case set.
 //!
 //! Every case runs unchanged against a simulated vehicle and against real
 //! hardware. A case that needs different logic per target does not belong
@@ -11,6 +11,7 @@ mod geofence;
 mod goto;
 mod land;
 mod link;
+mod mission;
 mod offline;
 mod rtl;
 mod takeoff;
@@ -33,5 +34,7 @@ pub fn all() -> &'static [&'static Case] {
         &offline::LINK_OFFLINE,
         &link::LINK_VERSION,
         &link::LINK_SIGNING,
+        &mission::MISSION_ACCEPTED,
+        &mission::MISSION_ABORT,
     ]
 }

@@ -8,54 +8,84 @@ pub mod addr;
 pub mod autopilot;
 pub mod command;
 pub mod frame;
+pub mod mission;
 pub mod shared;
 pub mod shared_tcp;
 pub mod state;
 pub mod telemetry;
 
-use std::sync::atomic::{ AtomicBool, AtomicU32, AtomicU8, Ordering };
-use std::sync::{ Arc, Mutex, RwLock };
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use ::mavlink::dialects::ardupilotmega::{
-    MavAutopilot,
-    MavMessage,
-    MavModeFlag,
-    MavState,
-    MavType,
-    AUTOPILOT_VERSION_REQUEST_DATA,
+    MavAutopilot, MavMessage, MavModeFlag, MavState, MavType, AUTOPILOT_VERSION_REQUEST_DATA,
     HEARTBEAT_DATA,
 };
-use ::mavlink::{ connect_async, AsyncConnection, AsyncMavConnection, MavHeader };
-use tokio::sync::{ broadcast, mpsc, watch };
+use ::mavlink::{connect_async, AsyncConnection, AsyncMavConnection, MavHeader};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time::MissedTickBehavior;
 
 use rustcam_drone_core::telemetry::Telemetry;
-use rustcam_drone_fc::components::{ ComponentRole, ComponentTable, ComponentTargets };
+use rustcam_drone_fc::components::{ComponentRole, ComponentTable, ComponentTargets};
 use rustcam_drone_fc::link::LinkConfig;
 use rustcam_drone_proto::common as proto;
 
 use crate::config::AdapterConfig;
 use addr::MavAddress;
 use autopilot::AutopilotHint;
-use command::{ role_of, PendingCommands };
+use command::{role_of, PendingCommands};
 use frame::FrameProtocol;
 use shared::SharedEndpoint;
 use shared_tcp::SharedTcpEndpoint;
-use state::{ StateChange, VehicleState };
+use state::{StateChange, VehicleState};
 
 pub use shared::EndpointRegistry;
 
-/// 飞控侧事件（上线 / 掉线 / STATUSTEXT 等），由 gRPC 会话转成 `DeviceEvent`。
+/// 飞控侧事件（上线 / 掉线 / STATUSTEXT / 航线进度等），由 gRPC 会话转成 `DeviceEvent`。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FcEvent {
-    pub event_type: String,
-    pub detail: String,
+pub enum FcEvent {
+    /// 通用通知，`event_type` 即上报的事件名。
+    Notice {
+        event_type: &'static str,
+        detail: String,
+    },
+    /// 航线执行进度；`total == 0` 表示总量未知（尚未上传或已重启）。
+    MissionProgress {
+        seq: u16,
+        total: u16,
+        phase: &'static str,
+    },
+}
+
+impl FcEvent {
+    /// 上报给平台的 `DeviceEvent.type`。
+    pub fn event_type(&self) -> &'static str {
+        match self {
+            FcEvent::Notice { event_type, .. } => event_type,
+            FcEvent::MissionProgress { .. } => "mission_progress",
+        }
+    }
+
+    /// 上报给平台的 `DeviceEvent.detail`。
+    ///
+    /// 航线进度用 `seq/total/phase` 编码：ReportEvent 只有一段文本，
+    /// 平台侧按同一格式解析。
+    pub fn detail(&self) -> String {
+        match self {
+            FcEvent::Notice { detail, .. } => detail.clone(),
+            FcEvent::MissionProgress { seq, total, phase } => {
+                format!("{seq}/{total}/{phase}")
+            }
+        }
+    }
 }
 
 struct Shared {
     state: Mutex<VehicleState>,
     pending: PendingCommands,
+    /// Mission protocol traffic between the reader task and the uploader.
+    mission: mission::MissionChannel,
     online: AtomicBool,
     target_system: AtomicU8,
     target_component: AtomicU8,
@@ -73,6 +103,7 @@ impl Shared {
         Shared {
             state: Mutex::new(state),
             pending: PendingCommands::new(),
+            mission: mission::MissionChannel::new(),
             online: AtomicBool::new(false),
             target_system: AtomicU8::new(1),
             target_component: AtomicU8::new(1),
@@ -150,7 +181,7 @@ impl SharedBus {
     fn subscribe(
         &self,
         sysid: u8,
-        link: &LinkConfig
+        link: &LinkConfig,
     ) -> (
         mpsc::UnboundedReceiver<(MavHeader, MavMessage)>,
         mpsc::UnboundedSender<(MavHeader, MavMessage)>,
@@ -227,24 +258,27 @@ pub enum FcLink {
 impl FcLink {
     pub async fn recv(&self) -> anyhow::Result<(MavHeader, MavMessage)> {
         match self {
-            FcLink::Owned(link) =>
-                loop {
-                    let raw = link.conn
-                        .recv_raw().await
-                        .map_err(|e| anyhow::anyhow!("mavlink recv failed: {e}"))?;
-                    let bytes = frame::raw_bytes(&raw);
-                    let decoded = {
-                        let protocol = link.protocol.read().unwrap_or_else(|e| e.into_inner());
-                        protocol.decode(&bytes)
-                    };
-                    // 验签不过的帧丢掉，继续等下一帧：不能因为一帧坏数据断链。
-                    if let Some(decoded) = decoded {
-                        break Ok(decoded);
-                    }
+            FcLink::Owned(link) => loop {
+                let raw = link
+                    .conn
+                    .recv_raw()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("mavlink recv failed: {e}"))?;
+                let bytes = frame::raw_bytes(&raw);
+                let decoded = {
+                    let protocol = link.protocol.read().unwrap_or_else(|e| e.into_inner());
+                    protocol.decode(&bytes)
+                };
+                // 验签不过的帧丢掉，继续等下一帧：不能因为一帧坏数据断链。
+                if let Some(decoded) = decoded {
+                    break Ok(decoded);
                 }
+            },
             FcLink::Shared(link) => {
                 let mut rx = link.rx.lock().await;
-                rx.recv().await.ok_or_else(|| anyhow::anyhow!("shared link route closed"))
+                rx.recv()
+                    .await
+                    .ok_or_else(|| anyhow::anyhow!("shared link route closed"))
             }
         }
     }
@@ -259,7 +293,8 @@ impl FcLink {
                     protocol.encode(&header, msg)
                 };
                 link.conn
-                    .send_raw(&raw).await
+                    .send_raw(&raw)
+                    .await
                     .map(|_| ())
                     .map_err(|e| anyhow::anyhow!("mavlink send failed: {e}"))
             }
@@ -305,11 +340,10 @@ impl FlightController {
         expected_compid: u8,
         link: &LinkConfig,
         components: &ComponentTable,
-        cfg: &AdapterConfig
+        cfg: &AdapterConfig,
     ) -> anyhow::Result<FlightController> {
-        let address = MavAddress::parse(addr).map_err(|e|
-            anyhow::anyhow!("invalid mavlink_addr `{addr}`: {e}")
-        )?;
+        let address = MavAddress::parse(addr)
+            .map_err(|e| anyhow::anyhow!("invalid mavlink_addr `{addr}`: {e}"))?;
         let hint = AutopilotHint::parse(&cfg.autopilot)?;
 
         tracing::info!(
@@ -324,25 +358,23 @@ impl FlightController {
             "connecting to flight controller"
         );
 
-        let mut conn = connect_async::<MavMessage>(address.as_str()).await.map_err(|e|
-            anyhow::anyhow!("mavlink connect {address} failed: {e}")
-        )?;
+        let mut conn = connect_async::<MavMessage>(address.as_str())
+            .await
+            .map_err(|e| anyhow::anyhow!("mavlink connect {address} failed: {e}"))?;
         // crate 的连接只负责传输：版本与签名逐帧决定，收帧放行任意版本，
         // 验签由链路按当前密钥自己做。
         conn.set_allow_recv_any_version(true);
         conn.setup_signing(None);
 
-        Ok(
-            Self::start(
-                FcLink::Owned(Arc::new(OwnedLink::new(conn, FrameProtocol::new(link)))),
-                hint,
-                drone_tag,
-                expected_sysid,
-                expected_compid,
-                components.clone(),
-                cfg
-            )
-        )
+        Ok(Self::start(
+            FcLink::Owned(Arc::new(OwnedLink::new(conn, FrameProtocol::new(link)))),
+            hint,
+            drone_tag,
+            expected_sysid,
+            expected_compid,
+            components.clone(),
+            cfg,
+        ))
     }
 
     /// 共享 `udpin` 端口上的单机链路：同一端口按帧头 `sysid` 分派。
@@ -353,7 +385,7 @@ impl FlightController {
         expected_compid: u8,
         link_config: &LinkConfig,
         components: &ComponentTable,
-        cfg: &AdapterConfig
+        cfg: &AdapterConfig,
     ) -> anyhow::Result<FlightController> {
         Self::connect_shared_bus(
             SharedBus::Udp(endpoint),
@@ -362,8 +394,9 @@ impl FlightController {
             expected_compid,
             link_config,
             components,
-            cfg
-        ).await
+            cfg,
+        )
+        .await
     }
 
     /// 共享 `tcpin` 端口上的单机链路：同一端口可服务多架飞控，按 `sysid` 分派。
@@ -374,7 +407,7 @@ impl FlightController {
         expected_compid: u8,
         link_config: &LinkConfig,
         components: &ComponentTable,
-        cfg: &AdapterConfig
+        cfg: &AdapterConfig,
     ) -> anyhow::Result<FlightController> {
         Self::connect_shared_bus(
             SharedBus::Tcp(endpoint),
@@ -383,8 +416,9 @@ impl FlightController {
             expected_compid,
             link_config,
             components,
-            cfg
-        ).await
+            cfg,
+        )
+        .await
     }
 
     async fn connect_shared_bus(
@@ -394,7 +428,7 @@ impl FlightController {
         expected_compid: u8,
         link_config: &LinkConfig,
         components: &ComponentTable,
-        cfg: &AdapterConfig
+        cfg: &AdapterConfig,
     ) -> anyhow::Result<FlightController> {
         if sysid == 0 {
             anyhow::bail!("shared endpoint link requires a non-zero sysid");
@@ -411,15 +445,21 @@ impl FlightController {
             "subscribing to shared flight controller endpoint"
         );
         let (rx, route) = bus.subscribe(sysid, link_config);
-        let link = FcLink::Shared(
-            Arc::new(SharedLink {
-                bus,
-                sysid,
-                route,
-                rx: tokio::sync::Mutex::new(rx),
-            })
-        );
-        Ok(Self::start(link, hint, drone_tag, sysid, expected_compid, components.clone(), cfg))
+        let link = FcLink::Shared(Arc::new(SharedLink {
+            bus,
+            sysid,
+            route,
+            rx: tokio::sync::Mutex::new(rx),
+        }));
+        Ok(Self::start(
+            link,
+            hint,
+            drone_tag,
+            sysid,
+            expected_compid,
+            components.clone(),
+            cfg,
+        ))
     }
 
     /// 构建控制器并启动读 / 心跳 / 遥测任务。
@@ -430,7 +470,7 @@ impl FlightController {
         expected_sysid: u8,
         expected_compid: u8,
         components: ComponentTable,
-        cfg: &AdapterConfig
+        cfg: &AdapterConfig,
     ) -> FlightController {
         let shared = Arc::new(Shared::new(hint, cfg.source_system, cfg.source_component));
         let header = MavHeader {
@@ -445,12 +485,10 @@ impl FlightController {
             command_timeout: Duration::from_millis(cfg.command_timeout_ms),
             telemetry_period: cfg.telemetry_period(),
             expected_sysid,
-            addressing: Arc::new(
-                RwLock::new(Addressing {
-                    expected_component: expected_compid,
-                    table: components,
-                })
-            ),
+            addressing: Arc::new(RwLock::new(Addressing {
+                expected_component: expected_compid,
+                table: components,
+            })),
         };
 
         let telemetry_capacity = cfg.buffer_size.clamp(64, 65_536);
@@ -476,16 +514,21 @@ impl FlightController {
             fc.event_tx.clone(),
             settings.clone(),
             fc.closed_tx.clone(),
-            shutdown_rx.clone()
+            shutdown_rx.clone(),
         );
         spawn_heartbeat(
             link,
             Arc::clone(&shared),
             fc.event_tx.clone(),
             settings.clone(),
-            shutdown_rx.clone()
+            shutdown_rx.clone(),
         );
-        spawn_telemetry(fc.telemetry_tx.clone(), Arc::clone(&shared), settings, shutdown_rx);
+        spawn_telemetry(
+            fc.telemetry_tx.clone(),
+            Arc::clone(&shared),
+            settings,
+            shutdown_rx,
+        );
 
         fc
     }
@@ -552,7 +595,11 @@ impl FlightController {
 
     /// 就地更新寻址信息：目标组件是每条命令的事，更新不必重建链路。
     pub fn update_addressing(&self, expected_component: u8, table: ComponentTable) {
-        let mut guard = self.settings.addressing.write().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self
+            .settings
+            .addressing
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         guard.expected_component = expected_component;
         guard.table = table;
     }
@@ -564,7 +611,8 @@ impl FlightController {
 
     /// 当前寻址信息（飞控 component id 与角色组件表）。
     fn addressing(&self) -> Addressing {
-        self.settings.addressing
+        self.settings
+            .addressing
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
@@ -610,7 +658,7 @@ impl FlightController {
         }
         let targets = ComponentTargets::resolve(
             &addressing.table,
-            (measured_component > 0).then_some(measured_component)
+            (measured_component > 0).then_some(measured_component),
         );
 
         tracing::info!(
@@ -623,6 +671,24 @@ impl FlightController {
             "executing command"
         );
 
+        // A mission is its own transaction: the flight controller asks for
+        // every item, so it cannot be expressed as a command plan.
+        if cmd.r#type == "mission" || cmd.r#type == "mission_stop" {
+            return mission::execute(
+                &self.link,
+                self.settings.header,
+                &self.shared.mission,
+                autopilot,
+                vehicle_type,
+                target_system,
+                targets.of(ComponentRole::Autopilot),
+                home,
+                self.settings.command_timeout,
+                &cmd,
+            )
+            .await;
+        }
+
         command::execute(
             &self.link,
             self.settings.header,
@@ -633,8 +699,9 @@ impl FlightController {
             &targets,
             home,
             self.settings.command_timeout,
-            &cmd
-        ).await
+            &cmd,
+        )
+        .await
     }
 }
 
@@ -668,10 +735,7 @@ impl FcPool {
     }
 
     pub fn len(&self) -> usize {
-        self.links
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .len()
+        self.links.read().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -682,12 +746,11 @@ impl FcPool {
     pub async fn execute(&self, drone_tag: &str, cmd: proto::Command) -> proto::CommandReply {
         match self.get(drone_tag) {
             Some(fc) => fc.execute(cmd).await,
-            None =>
-                rejected_reply(
-                    &cmd,
-                    404,
-                    &format!("drone `{drone_tag}` is not connected to this adapter")
-                ),
+            None => rejected_reply(
+                &cmd,
+                404,
+                &format!("drone `{drone_tag}` is not connected to this adapter"),
+            ),
         }
     }
 
@@ -722,12 +785,11 @@ fn spawn_reader(
     event_tx: broadcast::Sender<FcEvent>,
     settings: Settings,
     closed_tx: watch::Sender<bool>,
-    mut shutdown_rx: watch::Receiver<bool>
+    mut shutdown_rx: watch::Receiver<bool>,
 ) {
     tokio::spawn(async move {
         loop {
-            let received =
-                tokio::select! {
+            let received = tokio::select! {
                 received = link.recv() => received,
                 _ = wait_shutdown(&mut shutdown_rx) => break,
             };
@@ -747,16 +809,23 @@ fn spawn_reader(
 
             for change in changes {
                 match change {
-                    StateChange::Heartbeat { autopilot, armed, mode } => {
+                    StateChange::Heartbeat {
+                        autopilot,
+                        armed,
+                        mode,
+                    } => {
                         // HEARTBEAT 头里的 system/component 才是指令应发往的地址。
-                        shared.target_system.store(header.system_id as u8, Ordering::Relaxed);
-                        shared.target_component.store(header.component_id, Ordering::Relaxed);
+                        shared
+                            .target_system
+                            .store(header.system_id as u8, Ordering::Relaxed);
+                        shared
+                            .target_component
+                            .store(header.component_id, Ordering::Relaxed);
                         let first = !shared.online.swap(true, Ordering::SeqCst);
                         if first {
                             // 实测寻址号与平台分配不一致 → 告警（可能是端点配错或飞控换了 sysid）。
-                            if
-                                settings.expected_sysid > 0 &&
-                                (header.system_id as u8) != settings.expected_sysid
+                            if settings.expected_sysid > 0
+                                && (header.system_id as u8) != settings.expected_sysid
                             {
                                 tracing::warn!(
                                     drone_tag = %settings.drone_tag,
@@ -765,9 +834,11 @@ fn spawn_reader(
                                     "[Adapter] flight controller sysid differs from platform assignment"
                                 );
                             }
-                            let expected_compid = settings.addressing
+                            let expected_compid = settings
+                                .addressing
                                 .read()
-                                .unwrap_or_else(|e| e.into_inner()).expected_component;
+                                .unwrap_or_else(|e| e.into_inner())
+                                .expected_component;
                             if expected_compid > 0 && header.component_id != expected_compid {
                                 tracing::warn!(
                                     drone_tag = %settings.drone_tag,
@@ -784,8 +855,8 @@ fn spawn_reader(
                                 armed,
                                 "flight controller online"
                             );
-                            let _ = event_tx.send(FcEvent {
-                                event_type: "fc_online".into(),
+                            let _ = event_tx.send(FcEvent::Notice {
+                                event_type: "fc_online",
                                 detail: format!("{} {} armed={}", autopilot.as_str(), mode, armed),
                             });
                             // 主动索取固件版本，便于日志与前端展示。
@@ -793,7 +864,7 @@ fn spawn_reader(
                                 AUTOPILOT_VERSION_REQUEST_DATA {
                                     target_system: header.system_id as u8,
                                     target_component: header.component_id,
-                                }
+                                },
                             );
                             if let Err(e) = link.send(&settings.header, &req).await {
                                 tracing::debug!(error = %e, "failed to request autopilot version");
@@ -809,10 +880,33 @@ fn spawn_reader(
                             );
                         }
                     }
+                    StateChange::MissionRequest { seq } => {
+                        shared.mission.publish_request(seq);
+                    }
+                    StateChange::MissionAck { result } => {
+                        shared.mission.publish_ack(result);
+                    }
+                    StateChange::MissionCurrent { seq } => {
+                        let total = shared.mission.total();
+                        let _ = event_tx.send(FcEvent::MissionProgress {
+                            seq,
+                            total,
+                            phase: "waypoint",
+                        });
+                    }
+                    StateChange::MissionItemReached { seq } => {
+                        let total = shared.mission.total();
+                        let phase = if total > 0 && seq + 1 >= total {
+                            "completed"
+                        } else {
+                            "waypoint"
+                        };
+                        let _ = event_tx.send(FcEvent::MissionProgress { seq, total, phase });
+                    }
                     StateChange::StatusText { severity, text } => {
                         tracing::info!(severity, text = %text, "flight controller status text");
-                        let _ = event_tx.send(FcEvent {
-                            event_type: "statustext".into(),
+                        let _ = event_tx.send(FcEvent::Notice {
+                            event_type: "statustext",
                             detail: text,
                         });
                     }
@@ -820,37 +914,41 @@ fn spawn_reader(
                         tracing::info!(version = %version, unique_id = %unique_id, "autopilot firmware version");
                         // 版本与唯一标识只在变化时上抛：飞控会周期性重发版本消息。
                         if shared.note_version(&version) {
-                            let _ = event_tx.send(FcEvent {
-                                event_type: "autopilot_version".into(),
+                            let _ = event_tx.send(FcEvent::Notice {
+                                event_type: "autopilot_version",
                                 detail: version,
                             });
                         }
                         // 唯一标识单独上抛，供 gRPC 会话上报 IdentityReport。
                         if !unique_id.is_empty() && shared.note_identity(&unique_id) {
-                            let _ = event_tx.send(FcEvent {
-                                event_type: "identity".into(),
+                            let _ = event_tx.send(FcEvent::Notice {
+                                event_type: "identity",
                                 detail: unique_id,
                             });
                         }
                     }
                     StateChange::Landed { on_ground } => {
-                        let _ = event_tx.send(FcEvent {
-                            event_type: "landed_state".into(),
+                        let _ = event_tx.send(FcEvent::Notice {
+                            event_type: "landed_state",
                             detail: (if on_ground { "on_ground" } else { "in_air" }).to_string(),
                         });
                     }
-                    StateChange::ExternalGcs { system_id, component_id, commanding } => {
+                    StateChange::ExternalGcs {
+                        system_id,
+                        component_id,
+                        commanding,
+                    } => {
                         tracing::warn!(
                             system_id,
                             component_id,
                             commanding,
                             "[Adapter] external GCS detected on the flight controller link"
                         );
-                        let _ = event_tx.send(FcEvent {
+                        let _ = event_tx.send(FcEvent::Notice {
                             event_type: if commanding {
-                                "external_gcs_command".into()
+                                "external_gcs_command"
                             } else {
-                                "external_gcs".into()
+                                "external_gcs"
                             },
                             detail: format!(
                                 "external GCS sysid={system_id} compid={component_id} commanding={commanding}"
@@ -868,8 +966,8 @@ fn spawn_reader(
         // 链路结束：该机此前在线时上抛它自身的离线事件，平台据此把它标离线。
         // adapter 级别的聚合状态说明不了单机状态，只能由单机事件决定。
         if shared.online.swap(false, Ordering::SeqCst) {
-            let _ = event_tx.send(FcEvent {
-                event_type: "fc_offline".into(),
+            let _ = event_tx.send(FcEvent::Notice {
+                event_type: "fc_offline",
                 detail: "link closed".into(),
             });
         }
@@ -882,7 +980,7 @@ fn spawn_heartbeat(
     shared: Arc<Shared>,
     event_tx: broadcast::Sender<FcEvent>,
     settings: Settings,
-    mut shutdown_rx: watch::Receiver<bool>
+    mut shutdown_rx: watch::Receiver<bool>,
 ) {
     tokio::spawn(async move {
         let heartbeat = MavMessage::HEARTBEAT(HEARTBEAT_DATA {
@@ -916,14 +1014,18 @@ fn spawn_heartbeat(
                 let state = shared.lock_state();
                 state.is_online(now, settings.heartbeat_timeout.as_millis() as u64)
             };
-            tracing::info!(drone_tag=settings.drone_tag, online=online,"check drone online status");
+            tracing::info!(
+                drone_tag = settings.drone_tag,
+                online = online,
+                "check drone online status"
+            );
             if !online && shared.online.swap(false, Ordering::SeqCst) {
                 tracing::warn!(
                     timeout_ms = settings.heartbeat_timeout.as_millis() as u64,
                     "flight controller heartbeat lost"
                 );
-                let _ = event_tx.send(FcEvent {
-                    event_type: "fc_offline".into(),
+                let _ = event_tx.send(FcEvent::Notice {
+                    event_type: "fc_offline",
                     detail: "heartbeat timeout".into(),
                 });
             }
@@ -935,7 +1037,7 @@ fn spawn_telemetry(
     telemetry_tx: broadcast::Sender<Telemetry>,
     shared: Arc<Shared>,
     settings: Settings,
-    mut shutdown_rx: watch::Receiver<bool>
+    mut shutdown_rx: watch::Receiver<bool>,
 ) {
     tokio::spawn(async move {
         if *shutdown_rx.borrow() {
@@ -959,7 +1061,7 @@ fn spawn_telemetry(
                     &settings.drone_tag,
                     seq,
                     now,
-                    settings.heartbeat_timeout.as_millis() as u64
+                    settings.heartbeat_timeout.as_millis() as u64,
                 )
             };
             // 没有订阅者（gRPC 断线）时只是丢弃这一帧，遥测允许丢旧。
@@ -994,10 +1096,7 @@ pub fn now_ms() -> i64 {
 mod tests {
     use super::*;
     use ::mavlink::dialects::ardupilotmega::{
-        MavCmd,
-        MavResult,
-        COMMAND_ACK_DATA,
-        GLOBAL_POSITION_INT_DATA,
+        MavCmd, MavResult, COMMAND_ACK_DATA, GLOBAL_POSITION_INT_DATA,
     };
     use ::mavlink::MAVLinkV2MessageRaw;
     use rustcam_drone_fc::link::SigningProfile;
@@ -1022,7 +1121,7 @@ mod tests {
         MavMessage::HEARTBEAT(HEARTBEAT_DATA {
             custom_mode: rustcam_drone_fc::profile::px4_custom_mode(
                 rustcam_drone_fc::profile::PX4_MAIN_MODE_AUTO,
-                rustcam_drone_fc::profile::PX4_SUB_MODE_AUTO_LOITER
+                rustcam_drone_fc::profile::PX4_SUB_MODE_AUTO_LOITER,
             ),
             mavtype: MavType::MAV_TYPE_QUADROTOR,
             autopilot: MavAutopilot::MAV_AUTOPILOT_PX4,
@@ -1042,12 +1141,14 @@ mod tests {
             1,
             &LinkConfig::default(),
             &ComponentTable::default(),
-            &test_config()
-        ).await.unwrap();
+            &test_config(),
+        )
+        .await
+        .unwrap();
         let mut telemetry_rx = fc.subscribe_telemetry();
 
-        let vehicle = ::mavlink
-            ::connect_async::<MavMessage>(&format!("udpout:127.0.0.1:{port}")).await
+        let vehicle = ::mavlink::connect_async::<MavMessage>(&format!("udpout:127.0.0.1:{port}"))
+            .await
             .unwrap();
         let header = MavHeader {
             system_id: 1,
@@ -1057,18 +1158,18 @@ mod tests {
         vehicle.send(&header, &px4_heartbeat()).await.unwrap();
 
         // 状态与心跳并发：先等到带 PX4 标识的遥测
-        let telemetry = tokio::time
-            ::timeout(Duration::from_secs(3), async {
-                loop {
-                    match telemetry_rx.recv().await {
-                        Ok(t) if t.autopilot == "px4" => {
-                            break t;
-                        }
-                        _ => tokio::time::sleep(Duration::from_millis(10)).await,
+        let telemetry = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match telemetry_rx.recv().await {
+                    Ok(t) if t.autopilot == "px4" => {
+                        break t;
                     }
+                    _ => tokio::time::sleep(Duration::from_millis(10)).await,
                 }
-            }).await
-            .expect("should receive telemetry over MAVLink");
+            }
+        })
+        .await
+        .expect("should receive telemetry over MAVLink");
         assert_eq!(telemetry.mode, "AUTO.LOITER");
         assert_eq!(telemetry.drone_tag, "drone-001");
 
@@ -1086,21 +1187,22 @@ mod tests {
                     vy: 0,
                     vz: 0,
                     hdg: 9_000,
-                })
-            ).await
+                }),
+            )
+            .await
             .unwrap();
-        let telemetry = tokio::time
-            ::timeout(Duration::from_secs(3), async {
-                loop {
-                    match telemetry_rx.recv().await {
-                        Ok(t) if t.lat > 0.0 => {
-                            break t;
-                        }
-                        _ => tokio::time::sleep(Duration::from_millis(10)).await,
+        let telemetry = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match telemetry_rx.recv().await {
+                    Ok(t) if t.lat > 0.0 => {
+                        break t;
                     }
+                    _ => tokio::time::sleep(Duration::from_millis(10)).await,
                 }
-            }).await
-            .expect("position should be aggregated");
+            }
+        })
+        .await
+        .expect("position should be aggregated");
         assert!((telemetry.lat - 31.2304).abs() < 1e-6);
         assert!((telemetry.lon - 121.4737).abs() < 1e-6);
 
@@ -1117,16 +1219,16 @@ mod tests {
         };
         let execution = tokio::spawn(async move { fc_handle.execute(command).await });
 
-        let command_long = tokio::time
-            ::timeout(Duration::from_secs(3), async {
-                loop {
-                    let (_, msg) = vehicle.recv().await.unwrap();
-                    if let MavMessage::COMMAND_LONG(c) = msg {
-                        break c;
-                    }
+        let command_long = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let (_, msg) = vehicle.recv().await.unwrap();
+                if let MavMessage::COMMAND_LONG(c) = msg {
+                    break c;
                 }
-            }).await
-            .expect("adapter should send COMMAND_LONG");
+            }
+        })
+        .await
+        .expect("adapter should send COMMAND_LONG");
         assert_eq!(command_long.command, MavCmd::MAV_CMD_NAV_RETURN_TO_LAUNCH);
         assert_eq!(command_long.target_system, 1);
 
@@ -1136,12 +1238,13 @@ mod tests {
                 &MavMessage::COMMAND_ACK(COMMAND_ACK_DATA {
                     command: MavCmd::MAV_CMD_NAV_RETURN_TO_LAUNCH,
                     result: MavResult::MAV_RESULT_ACCEPTED,
-                })
-            ).await
+                }),
+            )
+            .await
             .unwrap();
 
-        let reply = tokio::time
-            ::timeout(Duration::from_secs(3), execution).await
+        let reply = tokio::time::timeout(Duration::from_secs(3), execution)
+            .await
             .expect("command should complete")
             .unwrap();
         assert_eq!(reply.status, rustcam_drone_core::command::status::ACCEPTED);
@@ -1165,13 +1268,15 @@ mod tests {
             1,
             &link,
             &ComponentTable::default(),
-            &test_config()
-        ).await.unwrap();
+            &test_config(),
+        )
+        .await
+        .unwrap();
         let mut telemetry_rx = fc.subscribe_telemetry();
 
         // Peer that only speaks MAVLink 1: a V2-only adapter would never see this.
-        let mut peer = ::mavlink
-            ::connect_async::<MavMessage>(&format!("udpout:127.0.0.1:{port}")).await
+        let mut peer = ::mavlink::connect_async::<MavMessage>(&format!("udpout:127.0.0.1:{port}"))
+            .await
             .unwrap();
         peer.set_protocol_version(::mavlink::MavlinkVersion::V1);
         let header = MavHeader {
@@ -1181,18 +1286,18 @@ mod tests {
         };
         peer.send(&header, &px4_heartbeat()).await.unwrap();
 
-        let telemetry = tokio::time
-            ::timeout(Duration::from_secs(3), async {
-                loop {
-                    match telemetry_rx.recv().await {
-                        Ok(t) if t.autopilot == "px4" => {
-                            break t;
-                        }
-                        _ => tokio::time::sleep(Duration::from_millis(10)).await,
+        let telemetry = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match telemetry_rx.recv().await {
+                    Ok(t) if t.autopilot == "px4" => {
+                        break t;
                     }
+                    _ => tokio::time::sleep(Duration::from_millis(10)).await,
                 }
-            }).await
-            .expect("MAVLink 1 heartbeat should be accepted");
+            }
+        })
+        .await
+        .expect("MAVLink 1 heartbeat should be accepted");
         assert_eq!(telemetry.drone_tag, "drone-001");
         fc.close();
     }
@@ -1216,13 +1321,14 @@ mod tests {
             1,
             &link,
             &ComponentTable::default(),
-            &test_config()
-        ).await.unwrap();
+            &test_config(),
+        )
+        .await
+        .unwrap();
         let mut telemetry_rx = fc.subscribe_telemetry();
 
-        let signing = ::mavlink::SigningData::from_config(
-            ::mavlink::SigningConfig::new(key, 0, true, false)
-        );
+        let signing =
+            ::mavlink::SigningData::from_config(::mavlink::SigningConfig::new(key, 0, true, false));
         let header = MavHeader {
             system_id: 1,
             component_id: 1,
@@ -1236,18 +1342,18 @@ mod tests {
         sock.connect(("127.0.0.1", port)).unwrap();
         sock.send(raw.raw_bytes()).unwrap();
 
-        let telemetry = tokio::time
-            ::timeout(Duration::from_secs(3), async {
-                loop {
-                    match telemetry_rx.recv().await {
-                        Ok(t) if t.autopilot == "px4" => {
-                            break t;
-                        }
-                        _ => tokio::time::sleep(Duration::from_millis(10)).await,
+        let telemetry = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match telemetry_rx.recv().await {
+                    Ok(t) if t.autopilot == "px4" => {
+                        break t;
                     }
+                    _ => tokio::time::sleep(Duration::from_millis(10)).await,
                 }
-            }).await
-            .expect("signed heartbeat should be accepted");
+            }
+        })
+        .await
+        .expect("signed heartbeat should be accepted");
         assert_eq!(telemetry.drone_tag, "drone-001");
         fc.close();
     }
@@ -1264,13 +1370,15 @@ mod tests {
             1,
             &LinkConfig::default(),
             &ComponentTable::default(),
-            &test_config()
-        ).await.unwrap();
+            &test_config(),
+        )
+        .await
+        .unwrap();
         let mut events = fc.subscribe_events();
 
-        let peer =
-            ::mavlink::connect_async::<MavMessage>(&format!("udpout:127.0.0.1:{port}")).await
-                .unwrap();
+        let peer = ::mavlink::connect_async::<MavMessage>(&format!("udpout:127.0.0.1:{port}"))
+            .await
+            .unwrap();
         let header = MavHeader {
             system_id: 1,
             component_id: 1,
@@ -1281,36 +1389,40 @@ mod tests {
         let online = tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 match events.recv().await {
-                    Ok(e) if e.event_type == "fc_online" => break e,
+                    Ok(e) if e.event_type() == "fc_online" => break e,
                     Ok(_) => continue,
-                    Err(_) => break FcEvent {
-                        event_type: "closed".into(),
-                        detail: String::new(),
-                    },
+                    Err(_) => {
+                        break FcEvent::Notice {
+                            event_type: "closed",
+                            detail: String::new(),
+                        }
+                    }
                 }
             }
         })
         .await
         .expect("应收到该机的上线事件");
-        assert_eq!(online.event_type, "fc_online");
+        assert_eq!(online.event_type(), "fc_online");
 
         fc.close();
 
         let offline = tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 match events.recv().await {
-                    Ok(e) if e.event_type == "fc_offline" => break e,
+                    Ok(e) if e.event_type() == "fc_offline" => break e,
                     Ok(_) => continue,
-                    Err(_) => break FcEvent {
-                        event_type: "closed".into(),
-                        detail: String::new(),
-                    },
+                    Err(_) => {
+                        break FcEvent::Notice {
+                            event_type: "closed",
+                            detail: String::new(),
+                        }
+                    }
                 }
             }
         })
         .await
         .expect("应收到该机的离线事件");
-        assert_eq!(offline.event_type, "fc_offline");
+        assert_eq!(offline.event_type(), "fc_offline");
     }
 
     /// 两架飞控共用一个 `udpin` 端口：遥测按 sysid 分流、指令只发往目标机。
@@ -1320,7 +1432,8 @@ mod tests {
         let key = format!("udpin:127.0.0.1:{port}");
         let registry = EndpointRegistry::new();
         let endpoint = registry
-            .get_or_bind(key.clone(), &format!("127.0.0.1:{port}")).await
+            .get_or_bind(key.clone(), &format!("127.0.0.1:{port}"))
+            .await
             .unwrap();
 
         let mut cfg = test_config();
@@ -1332,8 +1445,10 @@ mod tests {
             1,
             &LinkConfig::default(),
             &ComponentTable::default(),
-            &cfg
-        ).await.unwrap();
+            &cfg,
+        )
+        .await
+        .unwrap();
         let fc2 = FlightController::connect_shared(
             endpoint.clone(),
             2,
@@ -1341,16 +1456,18 @@ mod tests {
             1,
             &LinkConfig::default(),
             &ComponentTable::default(),
-            &cfg
-        ).await.unwrap();
+            &cfg,
+        )
+        .await
+        .unwrap();
         let mut t1 = fc1.subscribe_telemetry();
         let mut t2 = fc2.subscribe_telemetry();
 
-        let v1 = ::mavlink
-            ::connect_async::<MavMessage>(&format!("udpout:127.0.0.1:{port}")).await
+        let v1 = ::mavlink::connect_async::<MavMessage>(&format!("udpout:127.0.0.1:{port}"))
+            .await
             .unwrap();
-        let v2 = ::mavlink
-            ::connect_async::<MavMessage>(&format!("udpout:127.0.0.1:{port}")).await
+        let v2 = ::mavlink::connect_async::<MavMessage>(&format!("udpout:127.0.0.1:{port}"))
+            .await
             .unwrap();
         let h1 = MavHeader {
             system_id: 1,
@@ -1378,8 +1495,10 @@ mod tests {
                 vz: 0,
                 hdg: 0,
                 time_boot_ms: 1,
-            })
-        ).await.unwrap();
+            }),
+        )
+        .await
+        .unwrap();
         v2.send(
             &h2,
             &MavMessage::GLOBAL_POSITION_INT(GLOBAL_POSITION_INT_DATA {
@@ -1392,33 +1511,35 @@ mod tests {
                 vz: 0,
                 hdg: 0,
                 time_boot_ms: 1,
-            })
-        ).await.unwrap();
+            }),
+        )
+        .await
+        .unwrap();
 
-        let tel1 = tokio::time
-            ::timeout(Duration::from_secs(3), async {
-                loop {
-                    if let Ok(t) = t1.recv().await {
-                        if t.lat > 0.0 {
-                            break t;
-                        }
+        let tel1 = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Ok(t) = t1.recv().await {
+                    if t.lat > 0.0 {
+                        break t;
                     }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-            }).await
-            .expect("drone-001 telemetry");
-        let tel2 = tokio::time
-            ::timeout(Duration::from_secs(3), async {
-                loop {
-                    if let Ok(t) = t2.recv().await {
-                        if t.lat > 0.0 {
-                            break t;
-                        }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("drone-001 telemetry");
+        let tel2 = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Ok(t) = t2.recv().await {
+                    if t.lat > 0.0 {
+                        break t;
                     }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-            }).await
-            .expect("drone-002 telemetry");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("drone-002 telemetry");
         assert!((tel1.lat - 10.0).abs() < 1e-6, "drone-001 got {}", tel1.lat);
         assert!((tel2.lat - 20.0).abs() < 1e-6, "drone-002 got {}", tel2.lat);
 
@@ -1434,16 +1555,16 @@ mod tests {
         };
         let execution = tokio::spawn(async move { handle.execute(command).await });
 
-        let command_long = tokio::time
-            ::timeout(Duration::from_secs(3), async {
-                loop {
-                    let (_, msg) = v1.recv().await.unwrap();
-                    if let MavMessage::COMMAND_LONG(c) = msg {
-                        break c;
-                    }
+        let command_long = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let (_, msg) = v1.recv().await.unwrap();
+                if let MavMessage::COMMAND_LONG(c) = msg {
+                    break c;
                 }
-            }).await
-            .expect("target drone should receive COMMAND_LONG");
+            }
+        })
+        .await
+        .expect("target drone should receive COMMAND_LONG");
         assert_eq!(command_long.target_system, 1);
 
         let leaked = tokio::time::timeout(Duration::from_millis(300), async {
@@ -1453,7 +1574,8 @@ mod tests {
                     break;
                 }
             }
-        }).await;
+        })
+        .await;
         assert!(leaked.is_err(), "other drone must not receive the command");
 
         v1.send(
@@ -1461,10 +1583,12 @@ mod tests {
             &MavMessage::COMMAND_ACK(COMMAND_ACK_DATA {
                 command: MavCmd::MAV_CMD_NAV_RETURN_TO_LAUNCH,
                 result: MavResult::MAV_RESULT_ACCEPTED,
-            })
-        ).await.unwrap();
-        let reply = tokio::time
-            ::timeout(Duration::from_secs(3), execution).await
+            }),
+        )
+        .await
+        .unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(3), execution)
+            .await
             .expect("command should complete")
             .unwrap();
         assert_eq!(reply.status, rustcam_drone_core::command::status::ACCEPTED);
@@ -1472,13 +1596,13 @@ mod tests {
         fc1.close();
         fc2.close();
         // 两架都释放后共享端点应关闭；控制器的 Arc 全部释放后端口才可重新绑定。
-        tokio::time
-            ::timeout(Duration::from_secs(3), async {
-                while !endpoint.is_closed() {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            }).await
-            .expect("shared endpoint should close after all drones leave");
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !endpoint.is_closed() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("shared endpoint should close after all drones leave");
         drop(fc1);
         drop(fc2);
         drop(endpoint);
@@ -1489,8 +1613,12 @@ mod tests {
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-        }).await;
-        assert!(rebind.is_ok(), "port should be released after all drones drop");
+        })
+        .await;
+        assert!(
+            rebind.is_ok(),
+            "port should be released after all drones drop"
+        );
     }
 
     /// 关闭一台机不能误伤共用同一端口的其它机体：
@@ -1501,7 +1629,8 @@ mod tests {
         let key = format!("udpin:127.0.0.1:{port}");
         let registry = EndpointRegistry::new();
         let endpoint = registry
-            .get_or_bind(key.clone(), &format!("127.0.0.1:{port}")).await
+            .get_or_bind(key.clone(), &format!("127.0.0.1:{port}"))
+            .await
             .unwrap();
 
         let cfg = test_config();
@@ -1512,8 +1641,10 @@ mod tests {
             1,
             &LinkConfig::default(),
             &ComponentTable::default(),
-            &cfg
-        ).await.unwrap();
+            &cfg,
+        )
+        .await
+        .unwrap();
         let fc2 = FlightController::connect_shared(
             endpoint.clone(),
             2,
@@ -1521,8 +1652,10 @@ mod tests {
             1,
             &LinkConfig::default(),
             &ComponentTable::default(),
-            &cfg
-        ).await.unwrap();
+            &cfg,
+        )
+        .await
+        .unwrap();
         assert_eq!(endpoint.subscriber_count(), 2);
 
         let pool = FcPool::default();
@@ -1546,6 +1679,9 @@ mod tests {
         assert_eq!(count, 1, "只应摘掉 drone-001 的订阅");
         assert!(pool.get("drone-002").is_some(), "drone-002 不应被摘除");
         // 端口仍被 drone-002 占用，不应被释放。
-        assert!(std::net::UdpSocket::bind(("127.0.0.1", port)).is_err(), "共享端口不应被释放");
+        assert!(
+            std::net::UdpSocket::bind(("127.0.0.1", port)).is_err(),
+            "共享端口不应被释放"
+        );
     }
 }

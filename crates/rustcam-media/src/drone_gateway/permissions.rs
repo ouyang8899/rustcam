@@ -37,7 +37,13 @@ pub fn ws_msg_types(kind: &str) -> &'static [&'static str] {
         "alerts" => &["alert"],
         "control" => &["control"],
         "commands" => &["command"],
-        "events" => &["telemetry", "alert", "control", "command"],
+        "events" => &[
+            "telemetry",
+            "alert",
+            "control",
+            "command",
+            "mission_progress",
+        ],
         _ => &[],
     }
 }
@@ -293,8 +299,13 @@ mod tests {
         assert_eq!(ws_msg_types("alerts"), &["alert"]);
         assert_eq!(ws_msg_types("control"), &["control"]);
         assert_eq!(ws_msg_types("commands"), &["command"]);
-        assert_eq!(ws_msg_types("events").len(), 4);
+        assert_eq!(ws_msg_types("events").len(), 5);
         assert!(ws_msg_types("unknown").is_empty());
+    }
+
+    #[test]
+    fn events_channel_carries_mission_progress() {
+        assert!(ws_msg_types("events").contains(&"mission_progress"));
     }
 
     #[test]

@@ -36,6 +36,7 @@ export const useDroneStore = defineStore('drone', {
     telemetry: {},
     commands: {},
     controls: {},
+    missions: {},
     loading: false,
     wsConnected: false,
     ws: null,
@@ -405,6 +406,13 @@ export const useDroneStore = defineStore('drone', {
         }
       } else if (msg.msg_type === 'command') {
         this.commands[data.cmd_id] = { ...(this.commands[data.cmd_id] || {}), ...data }
+      } else if (msg.msg_type === 'mission_progress') {
+        this.missions[data.drone_tag] = {
+          drone_tag: data.drone_tag,
+          seq: data.seq,
+          total: data.total,
+          phase: data.phase,
+        }
       } else if (msg.msg_type === 'control') {
         this.controls[`${data.drone_tag}:${data.control_type}`] = {
           ...(this.controls[`${data.drone_tag}:${data.control_type}`] || {}),

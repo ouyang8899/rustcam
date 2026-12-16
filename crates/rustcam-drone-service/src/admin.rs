@@ -15,7 +15,7 @@ use crate::state::{
     ActiveMission, AuditRecord, DroneProfileRecord, DroneState, FenceRecord, RouteRecord,
     WaypointRecord,
 };
-use crate::{commands, control, geofence};
+use crate::{commands, control, fence_path, geofence, mission};
 
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -76,7 +76,10 @@ fn resolve_drone_tag(state: &DroneState, incoming: &str) -> Result<String, Strin
         .iter()
         .find(|e| e.key() != incoming && e.value().drone_tag.trim() == incoming)
     {
-        return Err(format!("drone_tag `{incoming}` 已被 `{}` 使用", other.key()));
+        return Err(format!(
+            "drone_tag `{incoming}` 已被 `{}` 使用",
+            other.key()
+        ));
     }
     Ok(incoming.to_string())
 }
@@ -203,9 +206,7 @@ pub fn upsert_profile(
     }
     let mavlink_compid = pick_or_keep(profile.mavlink_compid, prev_compid, 1);
     if !(1..=255).contains(&mavlink_compid) {
-        return Err(format!(
-            "invalid mavlink_compid `{mavlink_compid}`"
-        ));
+        return Err(format!("invalid mavlink_compid `{mavlink_compid}`"));
     }
     // 签名链路号参与签名哈希，两端必须一致；0 也是合法值（主链路）。
     let signing_link_id = profile.signing_link_id;
@@ -336,8 +337,7 @@ pub async fn assign_link_slot(
     let own_tag = profile.drone_tag.trim().to_string();
     if !own_tag.is_empty() {
         if let Some(prev) = state.profiles.get(&own_tag) {
-            if prev.adapter_id.trim() == adapter_id.as_str()
-                && !prev.mavlink_addr.trim().is_empty()
+            if prev.adapter_id.trim() == adapter_id.as_str() && !prev.mavlink_addr.trim().is_empty()
             {
                 profile.mavlink_addr = prev.mavlink_addr.clone();
                 profile.mavlink_sysid = prev.mavlink_sysid;
@@ -1026,14 +1026,8 @@ pub async fn execute_route(
     let mission_route = offset_route(&route, lateral_offset_m);
     control::ensure_holder(state, &target, control::CONTROL_FLIGHT, operator).await?;
     for (index, waypoint) in mission_route.waypoints.iter().enumerate() {
-        geofence::check_target(
-            state,
-            &target,
-            waypoint.lat,
-            waypoint.lon,
-            waypoint.alt,
-        )
-        .map_err(|e| format!("第 {} 个航点不可达：{e}", index + 1))?;
+        geofence::check_target(state, &target, waypoint.lat, waypoint.lon, waypoint.alt)
+            .map_err(|e| format!("第 {} 个航点不可达：{e}", index + 1))?;
     }
 
     let telemetry = latest_telemetry(state, &target).filter(|t| t.has_position());
@@ -1065,15 +1059,9 @@ pub async fn execute_route(
         .unwrap_or(false);
     if !covered {
         let need = (estimate + 180).min(3600) as i32;
-        control::renew(
-            state,
-            &target,
-            control::CONTROL_FLIGHT,
-            operator,
-            need,
-        )
-        .await
-        .map_err(|e| format!("任务预计 {estimate} 秒，自动延长控制权租约失败：{e}"))?;
+        control::renew(state, &target, control::CONTROL_FLIGHT, operator, need)
+            .await
+            .map_err(|e| format!("任务预计 {estimate} 秒，自动延长控制权租约失败：{e}"))?;
     }
 
     let plan: Vec<proto::Command> = (0..mission_route.waypoints.len())
@@ -1081,6 +1069,21 @@ pub async fn execute_route(
         .collect();
     let first_alt = mission_route.waypoints[0].alt.max(5.0);
     let airborne = telemetry.armed && telemetry.rel_alt > 2.0;
+
+    if state.config.mission_enabled {
+        return execute_route_as_mission(
+            state,
+            &target,
+            route_id,
+            &mission_route,
+            &telemetry,
+            airborne,
+            end_action,
+            operator,
+            reservation,
+        )
+        .await;
+    }
 
     let (reply, first_already_sent, wait_takeoff) = if airborne {
         let reply = commands::submit(state, plan[0].clone()).await;
@@ -1139,15 +1142,123 @@ fn mission_started(reply: &proto::CommandReply) -> bool {
     )
 }
 
+/// Execute the route as a single flight controller mission.
+///
+/// The platform only sends the plan; the flight controller advances through
+/// the waypoints itself and reports progress back as events.
+#[allow(clippy::too_many_arguments)]
+async fn execute_route_as_mission(
+    state: &DroneState,
+    target: &str,
+    route_id: &str,
+    route: &RouteRecord,
+    telemetry: &Telemetry,
+    airborne: bool,
+    end_action: &str,
+    operator: &str,
+    reservation: MissionReservation,
+) -> Result<proto::CommandReply, String> {
+    let mut plan = mission::compile_route(
+        route,
+        airborne,
+        telemetry.home_lat,
+        telemetry.home_lon,
+        telemetry.home_alt,
+        end_action,
+    );
+    plan.onboard_fence = mission::compile_fence(state, target);
+
+    // 全轨迹围栏预检：只看轨迹，不看单个航点。
+    let start = Some((telemetry.lat, telemetry.lon, telemetry.rel_alt));
+    let home = (telemetry.home_lat != 0.0 && telemetry.home_lon != 0.0)
+        .then(|| (telemetry.home_lat, telemetry.home_lon, 0.0));
+    if let Err(e) = fence_path::check(state, target, &plan, start, home) {
+        audit(
+            state,
+            target,
+            "route",
+            "execute",
+            operator,
+            "rejected",
+            &format!("route_id={route_id} {e}"),
+        );
+        return Err(e);
+    }
+
+    let mut params = std::collections::HashMap::new();
+    params.insert("mission".to_string(), plan.to_json());
+    let cmd = proto::Command {
+        cmd_id: format!("{route_id}-mission-{}", uuid::Uuid::new_v4().simple()),
+        drone_tag: target.to_string(),
+        r#type: "mission".into(),
+        params,
+        deadline_ms: now_ms() + 120_000,
+        operator: operator.to_string(),
+    };
+    let total = plan.items.len() as u16;
+    let reply = commands::submit(state, cmd).await;
+    if !mission_started(&reply) {
+        return Ok(reply);
+    }
+
+    // 任务槽记录进度，由 MissionProgress 事件推进。
+    if let Some(mut entry) = state.active_missions.get_mut(target) {
+        entry.phase = "running".into();
+        entry.total = total;
+    }
+    audit(
+        state,
+        target,
+        "route",
+        "execute",
+        operator,
+        "started",
+        &format!(
+            "route_id={route_id} mission items={total} auto_takeoff={} end_action={end_action}",
+            !airborne
+        ),
+    );
+
+    // The slot lives until the mission completes, aborts, or its deadline
+    // passes; whichever happens first releases the reservation.
+    let watchdog_state = state.clone();
+    let watchdog_tag = target.to_string();
+    tokio::spawn(async move {
+        let _reservation = reservation;
+        loop {
+            let still_ours = watchdog_state
+                .active_missions
+                .get(&watchdog_tag)
+                .map(|entry| entry.end_ms == _reservation.end_ms)
+                .unwrap_or(false);
+            if !still_ours || now_ms() >= _reservation.end_ms {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+    });
+    Ok(reply)
+}
+
 /// 任务启动失败或任务结束时释放活动任务槽。
 struct MissionReservation {
     state: DroneState,
     drone_tag: String,
+    /// 本次任务的截止时间；释放时据此确认槽位仍属于本任务。
+    end_ms: i64,
 }
 
 impl Drop for MissionReservation {
     fn drop(&mut self) {
-        self.state.active_missions.remove(&self.drone_tag);
+        let still_ours = self
+            .state
+            .active_missions
+            .get(&self.drone_tag)
+            .map(|entry| entry.end_ms == self.end_ms)
+            .unwrap_or(false);
+        if still_ours {
+            self.state.active_missions.remove(&self.drone_tag);
+        }
     }
 }
 
@@ -1159,10 +1270,7 @@ fn reserve_mission(
     route: &RouteRecord,
     estimate: i64,
 ) -> Result<MissionReservation, String> {
-    let _lock = state
-        .mission_lock
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _lock = state.mission_lock.lock().unwrap_or_else(|e| e.into_inner());
     let now = now_ms();
     let expired: Vec<String> = state
         .active_missions
@@ -1183,12 +1291,8 @@ fn reserve_mission(
         let mission = entry.value();
         for waypoint in &route.waypoints {
             for (active_lat, active_lon, active_alt) in &mission.waypoints {
-                if geofence::haversine_m(
-                    waypoint.lat,
-                    waypoint.lon,
-                    *active_lat,
-                    *active_lon,
-                ) < 15.0
+                if geofence::haversine_m(waypoint.lat, waypoint.lon, *active_lat, *active_lon)
+                    < 15.0
                     && (waypoint.alt - *active_alt).abs() < 10.0
                 {
                     return Err(format!(
@@ -1200,21 +1304,23 @@ fn reserve_mission(
             }
         }
     }
+    let end_ms = now + estimate.max(0) * 1000 + 300_000;
     state.active_missions.insert(
         drone_tag.to_string(),
-        ActiveMission {
-            route_id: route.id.clone(),
-            waypoints: route
+        ActiveMission::new(
+            route.id.clone(),
+            route
                 .waypoints
                 .iter()
                 .map(|w| (w.lat, w.lon, w.alt))
                 .collect(),
-            end_ms: now + estimate.max(0) * 1000 + 300_000,
-        },
+            end_ms,
+        ),
     );
     Ok(MissionReservation {
         state: state.clone(),
         drone_tag: drone_tag.to_string(),
+        end_ms,
     })
 }
 
@@ -1247,8 +1353,8 @@ fn offset_route(route: &RouteRecord, lateral_m: f64) -> RouteRecord {
         let dir = bearing + if lateral_m >= 0.0 { 90.0 } else { -90.0 };
         let d = lateral_m.abs();
         let dlat = d * dir.to_radians().cos() / 111_320.0;
-        let dlon =
-            d * dir.to_radians().sin() / (111_320.0 * waypoint.lat.to_radians().cos().abs().max(0.1));
+        let dlon = d * dir.to_radians().sin()
+            / (111_320.0 * waypoint.lat.to_radians().cos().abs().max(0.1));
         waypoints.push(WaypointRecord {
             lat: waypoint.lat + dlat,
             lon: waypoint.lon + dlon,
@@ -1362,12 +1468,7 @@ fn build_goto(
 ///
 /// 只有在租约过期/被释放且没有新持有人时才调用；被抢占时交给新持有人，
 /// 不做自动返航，避免和接管者的操作冲突。
-async fn send_safety_rtl(
-    state: &DroneState,
-    route: &RouteRecord,
-    drone_tag: &str,
-    reason: &str,
-) {
+async fn send_safety_rtl(state: &DroneState, route: &RouteRecord, drone_tag: &str, reason: &str) {
     let mut cmd = build_rtl(route, "system", drone_tag);
     cmd.cmd_id = format!("{}-safety-rtl-{}", route.id, uuid::Uuid::new_v4().simple());
     let reply = commands::submit_safety(state, cmd).await;
@@ -1383,7 +1484,10 @@ async fn send_safety_rtl(
         "safety_rtl",
         "system",
         result,
-        &format!("route_id={} reason={reason} status={}", route.id, reply.status),
+        &format!(
+            "route_id={} reason={reason} status={}",
+            route.id, reply.status
+        ),
     );
 }
 
@@ -1400,18 +1504,11 @@ async fn run_route(
     for (index, _) in route.waypoints.iter().enumerate() {
         // 航线可能持续十几分钟，期间租约过期/被抢占时必须停止继续下发，
         // 不能让任务在“已失去控制权”的状态下悄悄跑完。
-        if let Err(e) = control::ensure_holder(
-            &state,
-            &drone_tag,
-            control::CONTROL_FLIGHT,
-            &operator,
-        )
-        .await
+        if let Err(e) =
+            control::ensure_holder(&state, &drone_tag, control::CONTROL_FLIGHT, &operator).await
         {
             // 区分“被接管”和“无人持有”：被接管时交给新持有人；无人持有时安全返航。
-            if let Some(lease) =
-                control::get(&state, &drone_tag, control::CONTROL_FLIGHT).await
-            {
+            if let Some(lease) = control::get(&state, &drone_tag, control::CONTROL_FLIGHT).await {
                 audit(
                     &state,
                     &drone_tag,
@@ -1562,10 +1659,7 @@ async fn run_route(
                 "complete",
                 &operator,
                 "control_lost",
-                &format!(
-                    "route_id={} end_action={end_action} skipped: {e}",
-                    route.id
-                ),
+                &format!("route_id={} end_action={end_action} skipped: {e}", route.id),
             );
         } else {
             audit(
@@ -1577,7 +1671,13 @@ async fn run_route(
                 "control_expired",
                 &format!("route_id={} safety_rtl: {e}", route.id),
             );
-            send_safety_rtl(&state, &route, &drone_tag, "control_expired_before_end_action").await;
+            send_safety_rtl(
+                &state,
+                &route,
+                &drone_tag,
+                "control_expired_before_end_action",
+            )
+            .await;
         }
         return;
     }
@@ -1803,6 +1903,7 @@ pub async fn upsert_fence(
         "ok",
         &format!("fence_id={id} name={}", record.name),
     );
+    abort_missions_for_fence(state, &record, "geofence_changed");
     Ok(record)
 }
 
@@ -1812,11 +1913,29 @@ pub async fn delete_fence(state: &DroneState, id: &str, operator: &str) -> Resul
             .await
             .map_err(|e| format!("围栏删除入库失败：{e}"))?;
     }
-    let existed = state.fences.remove(id).is_some();
+    let removed = state.fences.remove(id);
+    let existed = removed.is_some();
     if existed {
         audit(state, "", "fence", "delete", operator, "ok", id);
+        if let Some((_, record)) = removed {
+            abort_missions_for_fence(state, &record, "geofence_changed");
+        }
     }
     Ok(existed)
+}
+
+/// 围栏变更后在飞任务必须重新评估轨迹：直接中止，不做自动重规划。
+fn abort_missions_for_fence(state: &DroneState, fence: &FenceRecord, reason: &str) {
+    // 先收集再中止：中止会写回任务槽，不能在遍历时改表。
+    let affected: Vec<String> = state
+        .active_missions
+        .iter()
+        .filter(|entry| geofence::applies(fence, entry.key()))
+        .map(|entry| entry.key().clone())
+        .collect();
+    for tag in affected {
+        mission::stop_async(state, &tag, "hold", "system", reason);
+    }
 }
 
 #[cfg(test)]
@@ -1978,7 +2097,8 @@ mod tests {
     fn signing_secret_is_stored_encrypted() {
         let state = state_with_master();
         let mut p = profile();
-        p.signing_secret = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff".into();
+        p.signing_secret =
+            "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff".into();
         let rec = upsert_profile(&state, p, "tester").expect("upsert");
         assert!(rec.signing_secret.starts_with("v1:"));
         assert!(!rec.signing_secret.contains("0011223344556677"));
@@ -2158,7 +2278,8 @@ mod tests {
     fn signing_secret_requires_master_key() {
         let state = DroneState::new(DroneConfig::default());
         let mut p = profile();
-        p.signing_secret = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff".into();
+        p.signing_secret =
+            "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff".into();
         assert!(upsert_profile(&state, p, "tester").is_err());
     }
 
@@ -2186,14 +2307,21 @@ mod tests {
     #[tokio::test]
     async fn route_association_is_stored_as_drone_tag_list() {
         let state = DroneState::new(DroneConfig::default());
-        let record = upsert_route(&state, route_proto(&[" drone-b ", "drone-a", "drone-a"]), "tester")
-            .await
-            .expect("upsert route");
+        let record = upsert_route(
+            &state,
+            route_proto(&[" drone-b ", "drone-a", "drone-a"]),
+            "tester",
+        )
+        .await
+        .expect("upsert route");
         assert_eq!(record.drone_tags, vec!["drone-a", "drone-b"]);
         // 单值字段是关联列表的派生值。
         assert_eq!(record.sole_drone_tag(), "");
         assert_eq!(route_to_proto(&record).drone_tag, "");
-        assert_eq!(route_to_proto(&record).drone_tags, vec!["drone-a", "drone-b"]);
+        assert_eq!(
+            route_to_proto(&record).drone_tags,
+            vec!["drone-a", "drone-b"]
+        );
     }
 
     #[tokio::test]

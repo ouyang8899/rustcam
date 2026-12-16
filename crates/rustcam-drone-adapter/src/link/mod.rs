@@ -147,11 +147,8 @@ impl IdentityReporter {
 
 /// 连接 drone-service 并注册；断线后指数退避重连，进程永不退出。
 pub async fn run(cfg: AdapterConfig) -> anyhow::Result<()> {
-    let mut backoff = Backoff::from_secs_jittered(
-        cfg.reconnect_min_secs,
-        cfg.reconnect_max_secs,
-        0.2,
-    );
+    let mut backoff =
+        Backoff::from_secs_jittered(cfg.reconnect_min_secs, cfg.reconnect_max_secs, 0.2);
     let ledger = Arc::new(CommandLedger::default());
     loop {
         match serve(&cfg, ledger.clone()).await {
@@ -292,10 +289,8 @@ async fn handle_service_message(
                 "[Adapter] registered with drone-service"
             );
             // 心跳周期以服务端为准（规则 §5.7：adapter 不得写死）。
-            let interval_secs = cfg_heartbeat_fallback(
-                ack.heartbeat_interval_sec,
-                cfg.heartbeat_interval_secs,
-            );
+            let interval_secs =
+                cfg_heartbeat_fallback(ack.heartbeat_interval_sec, cfg.heartbeat_interval_secs);
             spawn_heartbeat_forwarder(tx.clone(), pool.clone(), interval_secs);
 
             // 注册时下发的分配就是当前生效配置：后续快照与它做差量。
@@ -323,7 +318,6 @@ async fn handle_service_message(
                     "[Adapter] platform assigned no drones; check drone_device rows for this adapter_id"
                 );
             }
-
         }
         Some(service_message::Payload::AssignmentsUpdated(update)) => {
             // 平台重算分配后主动下发（全量快照）：按差量重建受影响的链路。
@@ -448,11 +442,8 @@ fn spawn_link_bootstrap(
 ) {
     tokio::spawn(async move {
         let drone_tag = assignment.drone_tag.clone();
-        let mut backoff = Backoff::from_secs_jittered(
-            cfg.reconnect_min_secs,
-            cfg.reconnect_max_secs,
-            0.2,
-        );
+        let mut backoff =
+            Backoff::from_secs_jittered(cfg.reconnect_min_secs, cfg.reconnect_max_secs, 0.2);
         loop {
             tokio::select! {
                 _ = wait_session_end(&mut session_rx) => return,
@@ -621,11 +612,8 @@ async fn supervise_link(
         pool.remove(&drone_tag);
         drop(current.take());
 
-        let mut backoff = Backoff::from_secs_jittered(
-            cfg.reconnect_min_secs,
-            cfg.reconnect_max_secs,
-            0.2,
-        );
+        let mut backoff =
+            Backoff::from_secs_jittered(cfg.reconnect_min_secs, cfg.reconnect_max_secs, 0.2);
         let rebuilt = loop {
             if !*session_rx.borrow() {
                 return;
@@ -741,12 +729,14 @@ async fn open_assignment(
     // 拨号可能长时间挂起（对端不可达时由 OS 决定超时）：超时后转后台重试，
     // 避免一架机拖住整个会话启动。
     let timeout = Duration::from_millis(cfg.connect_timeout_ms.max(1));
-    let connected = tokio::time::timeout(timeout, attempt).await.unwrap_or_else(|_| {
-        Err(anyhow::anyhow!(
-            "flight controller connect timed out after {} ms",
-            timeout.as_millis()
-        ))
-    });
+    let connected = tokio::time::timeout(timeout, attempt)
+        .await
+        .unwrap_or_else(|_| {
+            Err(anyhow::anyhow!(
+                "flight controller connect timed out after {} ms",
+                timeout.as_millis()
+            ))
+        });
     connected.map_err(|e| {
         tracing::warn!(
             drone_tag = %drone_tag,
@@ -793,15 +783,7 @@ async fn apply_assignments(
                 };
                 match open_assignment(cfg, endpoints, assignment).await {
                     Ok(fc) => {
-                        attach_link(
-                            cfg,
-                            tx,
-                            pool,
-                            endpoints,
-                            assignment,
-                            fc,
-                            session_rx.clone(),
-                        );
+                        attach_link(cfg, tx, pool, endpoints, assignment, fc, session_rx.clone());
                         tracker.set_applied(&drone_tag, (*assignment).clone());
                         report.connected += 1;
                     }
@@ -972,10 +954,7 @@ fn spawn_heartbeat_forwarder(
                     },
                 })),
             };
-               tracing::info!(
-                online = online,
-                "[Adapter] heartbeat with drone-service"
-            );
+            tracing::info!(online = online, "[Adapter] heartbeat with drone-service");
             if tx.send(msg).await.is_err() {
                 break;
             }
@@ -1024,14 +1003,14 @@ fn spawn_event_forwarder(tx: mpsc::Sender<AdapterMessage>, fc: FlightController)
                 received = event_rx.recv() => match received {
                     Ok(event) => {
                         // 唯一标识走 IdentityReport 通道，不重复作为设备事件上报。
-                        if event.event_type == IDENTITY_EVENT {
+                        if event.event_type() == IDENTITY_EVENT {
                             continue;
                         }
                         let msg = AdapterMessage {
                             payload: Some(Payload::Event(rustcam_drone_proto::common::DeviceEvent {
                                 drone_tag: drone_tag.clone(),
-                                r#type: event.event_type,
-                                detail: event.detail,
+                                r#type: event.event_type().to_string(),
+                                detail: event.detail(),
                                 ts_ms: fc::now_ms(),
                             })),
                         };
@@ -1070,10 +1049,10 @@ fn spawn_identity_forwarder(
                 _ = fc::wait_shutdown(&mut shutdown_rx) => break,
                 received = event_rx.recv() => match received {
                     Ok(event) => {
-                        if event.event_type != IDENTITY_EVENT {
+                        if event.event_type() != IDENTITY_EVENT {
                             continue;
                         }
-                        reporter.report(&tx, &event.detail).await;
+                        reporter.report(&tx, &event.detail()).await;
                     }
                     Err(RecvError::Lagged(skipped)) => {
                         tracing::warn!(skipped, "adapter identity subscriber lagged");
@@ -1230,7 +1209,8 @@ mod tests {
         ];
 
         let endpoints = EndpointRegistry::new();
-        let connected = connect_assignments(&cfg, &tx, &pool, &endpoints, &assignments, session()).await;
+        let connected =
+            connect_assignments(&cfg, &tx, &pool, &endpoints, &assignments, session()).await;
 
         assert_eq!(connected, 1, "失败的那架应被跳过，其余照常建链");
         assert!(pool.get("drone-bad").is_none());
@@ -1302,7 +1282,8 @@ mod tests {
     }
 
     #[test]
-    fn ledger_keeps_pending_replies_for_resend() {        let ledger = CommandLedger::default();
+    fn ledger_keeps_pending_replies_for_resend() {
+        let ledger = CommandLedger::default();
         ledger.record_reply(CommandReply {
             cmd_id: "cmd-1".into(),
             drone_tag: "d1".into(),

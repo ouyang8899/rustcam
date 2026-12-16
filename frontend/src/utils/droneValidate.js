@@ -141,6 +141,16 @@ export function isRoute(value) {
   )
 }
 
+export function isMissionProgress(value) {
+  if (!isObject(value)) return false
+  return (
+    isNonEmptyString(value.drone_tag) &&
+    isNumber(value.seq) &&
+    isNumber(value.total) &&
+    isNonEmptyString(value.phase)
+  )
+}
+
 export function isWsEnvelope(value) {
   if (!isObject(value)) return false
   return isNonEmptyString(value.msg_type) && isObject(value.data)
@@ -156,6 +166,8 @@ export function isPayloadOf(msgType, data) {
       return isControl(data)
     case 'command':
       return isCommandReply(data)
+    case 'mission_progress':
+      return isMissionProgress(data)
     default:
       return false
   }

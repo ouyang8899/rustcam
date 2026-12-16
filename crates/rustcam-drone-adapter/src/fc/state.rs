@@ -4,7 +4,7 @@
 //! 因此可以用构造出来的消息做完整单测，不需要真实飞控。
 
 use ::mavlink::dialects::ardupilotmega::{
-    MavAutopilot, MavLandedState, MavMessage, MavModeFlag, MavResult, MavType,
+    MavAutopilot, MavLandedState, MavMessage, MavMissionResult, MavModeFlag, MavResult, MavType,
 };
 
 use rustcam_drone_core::telemetry::Telemetry;
@@ -62,6 +62,22 @@ pub enum StateChange {
         system_id: u8,
         component_id: u8,
         commanding: bool,
+    },
+    /// The flight controller asks for one mission item.
+    MissionRequest {
+        seq: u16,
+    },
+    /// The flight controller answered the mission upload.
+    MissionAck {
+        result: MavMissionResult,
+    },
+    /// The flight controller switched to this mission item.
+    MissionCurrent {
+        seq: u16,
+    },
+    /// The vehicle reached this mission item.
+    MissionItemReached {
+        seq: u16,
     },
 }
 
@@ -223,15 +239,25 @@ impl VehicleState {
         self.last_seen_ms = now_ms;
 
         // 本链路自身的 GCS 身份：帧头 id 与配置一致的即是自己发的帧。
-        let is_self = source_system == self.source_system
-            && source_component == self.source_component;
+        let is_self =
+            source_system == self.source_system && source_component == self.source_component;
 
         match msg {
             MavMessage::COMMAND_LONG(cmd) => {
-                self.note_command(cmd.command as u32, source_system, source_component, &mut changes);
+                self.note_command(
+                    cmd.command as u32,
+                    source_system,
+                    source_component,
+                    &mut changes,
+                );
             }
             MavMessage::COMMAND_INT(cmd) => {
-                self.note_command(cmd.command as u32, source_system, source_component, &mut changes);
+                self.note_command(
+                    cmd.command as u32,
+                    source_system,
+                    source_component,
+                    &mut changes,
+                );
             }
             MavMessage::HEARTBEAT(hb) => {
                 if hb.mavtype == MavType::MAV_TYPE_GCS && !is_self {
@@ -367,6 +393,20 @@ impl VehicleState {
                     command: ack.command as u32 as u16,
                     result: ack.result,
                 });
+            }
+            MavMessage::MISSION_REQUEST_INT(req) => {
+                changes.push(StateChange::MissionRequest { seq: req.seq });
+            }
+            MavMessage::MISSION_ACK(ack) => {
+                changes.push(StateChange::MissionAck {
+                    result: ack.mavtype,
+                });
+            }
+            MavMessage::MISSION_CURRENT(current) => {
+                changes.push(StateChange::MissionCurrent { seq: current.seq });
+            }
+            MavMessage::MISSION_ITEM_REACHED(reached) => {
+                changes.push(StateChange::MissionItemReached { seq: reached.seq });
             }
             MavMessage::STATUSTEXT(text) => {
                 let raw = &text.text[..];
@@ -924,6 +964,32 @@ mod tests {
         assert!((t.hdop - 1.2).abs() < 1e-9);
         assert!((t.home_lat - 31.23).abs() < 1e-9);
         assert!((t.home_alt - 50.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn mission_current_becomes_a_state_change() {
+        let mut st = VehicleState::new(AutopilotHint::Auto);
+        let changes = apply_fc(
+            &mut st,
+            MavMessage::MISSION_CURRENT(MISSION_CURRENT_DATA { seq: 3 }),
+            0,
+        );
+        assert!(changes
+            .iter()
+            .any(|c| matches!(c, StateChange::MissionCurrent { seq } if *seq == 3)));
+    }
+
+    #[test]
+    fn mission_item_reached_becomes_a_state_change() {
+        let mut st = VehicleState::new(AutopilotHint::Auto);
+        let changes = apply_fc(
+            &mut st,
+            MavMessage::MISSION_ITEM_REACHED(MISSION_ITEM_REACHED_DATA { seq: 2 }),
+            0,
+        );
+        assert!(changes
+            .iter()
+            .any(|c| matches!(c, StateChange::MissionItemReached { seq } if *seq == 2)));
     }
 
     #[test]
