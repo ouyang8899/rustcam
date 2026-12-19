@@ -173,6 +173,13 @@ impl TryFrom<DeviceRow> for Device {
                 "VideoServer" => DeviceType::VideoServer,
                 "Camera" => DeviceType::Camera,
                 "Platform" => DeviceType::Platform,
+                "Alarm" => DeviceType::Alarm,
+                "AudioInput" => DeviceType::AudioInput,
+                "AudioOutput" => DeviceType::AudioOutput,
+                "VideoInput" => DeviceType::VideoInput,
+                "VideoOutput" => DeviceType::VideoOutput,
+                "VideoChannel" => DeviceType::VideoChannel,
+                "Storage" => DeviceType::Storage,
                 _ => DeviceType::Other,
             })
             .unwrap_or(DeviceType::Other);
@@ -1953,6 +1960,13 @@ impl TryFrom<ChannelRow> for Channel {
                 "VideoServer" => DeviceType::VideoServer,
                 "Camera" => DeviceType::Camera,
                 "Platform" => DeviceType::Platform,
+                "Alarm" => DeviceType::Alarm,
+                "AudioInput" => DeviceType::AudioInput,
+                "AudioOutput" => DeviceType::AudioOutput,
+                "VideoInput" => DeviceType::VideoInput,
+                "VideoOutput" => DeviceType::VideoOutput,
+                "VideoChannel" => DeviceType::VideoChannel,
+                "Storage" => DeviceType::Storage,
                 _ => DeviceType::Other,
             })
             .unwrap_or(DeviceType::Other);

@@ -113,6 +113,11 @@ impl Channel {
         self.is_voice_input_channel() || self.is_voice_output_channel()
     }
 
+    /// Alarm input channel (type code 134). Carries no media.
+    pub fn is_alarm_channel(&self) -> bool {
+        self.get_device_type_code() == Some(134)
+    }
+
     pub fn is_ipc(&self) -> bool {
         self.device_type == DeviceType::IPC || self.device_type_code.as_deref() == Some("132")
     }

@@ -308,6 +308,8 @@ impl WebSocketAdapter {
                             .get("alarm_id")
                             .and_then(|v| v.as_str())
                             .map(|s| s.to_string()),
+                        alarm_method: None,
+                        alarm_priority: None,
                         timestamp: chrono::Utc::now(),
                     });
                 }

@@ -154,8 +154,15 @@ pub enum DeviceType {
     DVR,
     Encoder,
     VideoServer,
+    VideoChannel,
     Camera,
     Platform,
+    Alarm,
+    AudioInput,
+    AudioOutput,
+    VideoInput,
+    VideoOutput,
+    Storage,
     Other,
 }
 
@@ -167,8 +174,15 @@ impl fmt::Display for DeviceType {
             DeviceType::DVR => write!(f, "DVR"),
             DeviceType::Encoder => write!(f, "Encoder"),
             DeviceType::VideoServer => write!(f, "VideoServer"),
+            DeviceType::VideoChannel => write!(f, "VideoChannel"),
             DeviceType::Camera => write!(f, "Camera"),
             DeviceType::Platform => write!(f, "Platform"),
+            DeviceType::Alarm => write!(f, "Alarm"),
+            DeviceType::AudioInput => write!(f, "AudioInput"),
+            DeviceType::AudioOutput => write!(f, "AudioOutput"),
+            DeviceType::VideoInput => write!(f, "VideoInput"),
+            DeviceType::VideoOutput => write!(f, "VideoOutput"),
+            DeviceType::Storage => write!(f, "Storage"),
             DeviceType::Other => write!(f, "Other"),
         }
     }
@@ -181,27 +195,34 @@ impl Default for DeviceType {
 }
 
 impl DeviceType {
+    /// GB/T 28181-2016 附录B 的设备类型编码 → 设备类型。
+    ///
+    /// 类型码是 20 位国标 ID 的第 11-13 位（`code[10..13]`）。未收录的编码
+    /// 归为 [`DeviceType::Other`]；原始 3 位编码另外存在 `device_type_code`
+    /// 列里，所以厂商自定义编码也不会丢信息。
     pub fn from_gb28181_code(code: &str) -> Self {
-        if code.len() < 13 {
-            return DeviceType::Other;
-        }
-        let type_code = &code[10..13];
+        let type_code = match code.get(10..13).and_then(|t| t.parse::<u32>().ok()) {
+            Some(n) => n,
+            None => return DeviceType::Other,
+        };
         match type_code {
-            "111" => DeviceType::DVR,
-            "112" => DeviceType::VideoServer,
-            "113" => DeviceType::Encoder,
-            "118" => DeviceType::NVR,
-            "130" => DeviceType::DVR,
-            "131" => DeviceType::Camera,
-            "132" => DeviceType::IPC,
-            _ => {
-                if let Ok(num) = type_code.parse::<u32>() {
-                    if (200..=216).contains(&num) {
-                        return DeviceType::Platform;
-                    }
-                }
-                DeviceType::Other
-            }
+            111 => DeviceType::DVR,
+            112 => DeviceType::VideoServer,
+            113 => DeviceType::Encoder,
+            118 => DeviceType::NVR,
+            119 => DeviceType::Storage,
+            120..=129 => DeviceType::VideoServer,
+            130 => DeviceType::DVR,
+            131 => DeviceType::Camera,
+            132 => DeviceType::IPC,
+            133 => DeviceType::VideoChannel,
+            134 | 135 => DeviceType::Alarm,
+            136 => DeviceType::AudioInput,
+            137 => DeviceType::AudioOutput,
+            138 => DeviceType::VideoInput,
+            139 => DeviceType::VideoOutput,
+            200..=216 => DeviceType::Platform,
+            _ => DeviceType::Other,
         }
     }
 }
@@ -484,6 +505,40 @@ pub struct DeviceWithChildren {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_device_type_from_gb28181_code() {
+        let cases = [
+            ("12010100001110000011", DeviceType::DVR),
+            ("12010100001120000011", DeviceType::VideoServer),
+            ("12010100001130000011", DeviceType::Encoder),
+            ("12010100001180000011", DeviceType::NVR),
+            ("12010100001190000011", DeviceType::Storage),
+            ("12010100001290000011", DeviceType::VideoServer),
+            ("12010100001300000011", DeviceType::DVR),
+            ("12010100001310000011", DeviceType::Camera),
+            ("12010100001320000011", DeviceType::IPC),
+            ("12010100001330000011", DeviceType::VideoChannel),
+            ("12010100001340000011", DeviceType::Alarm),
+            ("12010100001350000011", DeviceType::Alarm),
+            ("12010100001360000011", DeviceType::AudioInput),
+            ("12010100001370000011", DeviceType::AudioOutput),
+            ("12010100001380000011", DeviceType::VideoInput),
+            ("12010100001390000011", DeviceType::VideoOutput),
+            ("12010100002000000011", DeviceType::Platform),
+            ("12010100002160000011", DeviceType::Platform),
+            ("12010100009990000011", DeviceType::Other),
+            ("1201010000", DeviceType::Other),
+        ];
+        for (code, expected) in cases {
+            assert_eq!(
+                DeviceType::from_gb28181_code(code),
+                expected,
+                "type code of {}",
+                code
+            );
+        }
+    }
 
     #[test]
     fn test_set_online_keeps_the_maintaining_status() {

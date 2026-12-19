@@ -119,6 +119,8 @@ pub enum SignalEvent {
         device_tag: Option<String>,
         channel_tag: Option<String>,
         alarm_type: String,
+        alarm_method: Option<i32>,
+        alarm_priority: Option<i32>,
         message: String,
         alarm_id: Option<String>,
         timestamp: DateTime<Utc>,
@@ -449,7 +451,7 @@ impl CatalogChannel {
 
     pub fn get_device_type_code(&self) -> Option<u32> {
         if self.device_id.len() >= 13 {
-            self.device_id[8..12].parse().ok()
+            self.device_id[10..13].parse().ok()
         } else {
             None
         }
@@ -470,8 +472,14 @@ impl CatalogChannel {
         }
     }
 
+    /// Alarm input channel (type code 134). Carries no media: alarm
+    /// notifications are subscribed on it instead of being pulled as a stream.
+    pub fn is_alarm_channel(&self) -> bool {
+        self.get_device_type_code() == Some(134)
+    }
+
     pub fn is_video_channel(&self) -> bool {
-        !self.is_audio_channel()
+        !self.is_audio_channel() && !self.is_alarm_channel()
     }
 }
 
@@ -527,3 +535,68 @@ pub enum TalkResponseStatus {
 }
 
 pub use crate::common_types::TransportType;
+
+#[cfg(test)]
+mod tests {
+    use super::CatalogChannel;
+
+    fn channel(device_id: &str) -> CatalogChannel {
+        CatalogChannel {
+            device_id: device_id.to_string(),
+            name: String::new(),
+            manufacturer: None,
+            model: None,
+            status: "ON".to_string(),
+            parental: false,
+            parent_id: None,
+            civil_code: None,
+            address: None,
+            ip_address: None,
+            port: None,
+            owner: None,
+            secrecy: None,
+            device_type: None,
+            ptz_type: None,
+            info: None,
+        }
+    }
+
+    #[test]
+    fn type_code_comes_from_digits_11_to_13() {
+        assert_eq!(
+            channel("12010100001320000011").get_device_type_code(),
+            Some(132)
+        );
+        assert_eq!(
+            channel("12010100001340000011").get_device_type_code(),
+            Some(134)
+        );
+        assert_eq!(
+            channel("12010100001370000011").get_device_type_code(),
+            Some(137)
+        );
+    }
+
+    #[test]
+    fn alarm_channel_is_detected_and_is_not_a_video_channel() {
+        let alarm = channel("12010100001340000011");
+        assert!(alarm.is_alarm_channel());
+        assert!(!alarm.is_video_channel());
+        assert!(!alarm.is_audio_channel());
+    }
+
+    #[test]
+    fn voice_output_channel_is_not_a_video_channel() {
+        let voice = channel("12010100001370000011");
+        assert!(voice.is_voice_output_channel());
+        assert!(!voice.is_video_channel());
+    }
+
+    #[test]
+    fn ipc_channel_is_a_video_channel() {
+        let ipc = channel("12010100001320000011");
+        assert!(ipc.is_video_channel());
+        assert!(!ipc.is_alarm_channel());
+        assert!(!ipc.is_audio_channel());
+    }
+}

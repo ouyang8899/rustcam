@@ -5,7 +5,7 @@ use crate::domain::recording::{CreateRecordingRequest, Recording, RecordingState
 use crate::domain::recording_policy::{PolicyType, RecordingPolicy};
 use crate::protocol::event::SignalEvent;
 use chrono::{DateTime, Utc};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use tokio::time::{interval, Duration};
@@ -13,7 +13,7 @@ use tokio::time::{interval, Duration};
 struct AlarmRecordingState {
     pub recording_id: i64,
     pub stream_key: String,
-    pub alarm_type: String,
+    pub alarm_types: HashSet<String>,
     pub latest_alarm_id: i64,
     pub last_alarm_at: DateTime<Utc>,
     pub recovery_secs: u32,
@@ -21,9 +21,45 @@ struct AlarmRecordingState {
     pub stop_timer_handle: Option<tokio::task::JoinHandle<()>>,
 }
 
-/// 一个流上的同一类报警属于一个“报警会话”
-fn alarm_session_key(stream_key: &str, alarm_type: &str) -> String {
-    format!("{}#{}", stream_key, alarm_type)
+impl AlarmRecordingState {
+    fn new(
+        recording_id: i64,
+        stream_key: String,
+        alarm_type: String,
+        alarm_id: i64,
+        now: DateTime<Utc>,
+        recovery_secs: u32,
+        post_record_secs: u32,
+    ) -> Self {
+        let mut alarm_types = HashSet::new();
+        alarm_types.insert(alarm_type);
+        Self {
+            recording_id,
+            stream_key,
+            alarm_types,
+            latest_alarm_id: alarm_id,
+            last_alarm_at: now,
+            recovery_secs,
+            post_record_secs,
+            stop_timer_handle: None,
+        }
+    }
+
+    fn record_alarm(&mut self, alarm_id: i64, alarm_type: &str, at: DateTime<Utc>) {
+        self.alarm_types.insert(alarm_type.to_string());
+        self.latest_alarm_id = alarm_id;
+        self.last_alarm_at = at;
+    }
+
+    fn matches_recovery(
+        &self,
+        device_tag: &str,
+        channel_tag: Option<&str>,
+        alarm_type: &str,
+    ) -> bool {
+        self.alarm_types.contains(alarm_type)
+            && session_matches(&self.stream_key, device_tag, channel_tag)
+    }
 }
 
 /// 兜底恢复判定：连续 `recovery_secs` 秒没有新的报警上报即视为恢复（0=关闭）
@@ -36,16 +72,47 @@ fn alarm_session_should_end(
         && now.signed_duration_since(last_alarm_at).num_seconds() >= recovery_secs as i64
 }
 
-/// stream_key 形如 `device_tag/channel_tag`
 fn session_matches(stream_key: &str, device_tag: &str, channel_tag: Option<&str>) -> bool {
-    let mut parts = stream_key.splitn(2, '/');
-    let device = parts.next().unwrap_or("");
-    let channel = parts.next();
+    let Some((device, channel)) =
+        crate::common::device_utils::parse_stream_key_loose(stream_key)
+    else {
+        return false;
+    };
     device == device_tag
         && match channel_tag {
-            Some(expected) => channel == Some(expected),
+            Some(expected) => channel == expected,
             None => true,
         }
+}
+
+fn pending_alarm_targets(active: &HashMap<String, AlarmRecordingState>) -> Vec<(String, String)> {
+    let mut targets: Vec<(String, String)> = Vec::new();
+    for state in active.values() {
+        if let Some(pair) = crate::common::device_utils::parse_stream_key_loose(&state.stream_key)
+        {
+            if !targets.contains(&pair) {
+                targets.push(pair);
+            }
+        }
+    }
+    targets
+}
+
+fn resolve_stream_media_server(
+    streams: &dashmap::DashMap<String, crate::domain::stream::Stream>,
+    stream_key: &str,
+) -> Option<(String, String)> {
+    let (device_tag, channel_tag) =
+        crate::common::device_utils::parse_stream_key_loose(stream_key)?;
+    let cache_key = crate::common::device_utils::format_cache_key(&device_tag, &channel_tag);
+    let stream = streams.get(&cache_key)?;
+    let app = stream.app.clone();
+    let server_tag = if stream.media_server_tag.is_empty() {
+        "default".to_string()
+    } else {
+        stream.media_server_tag.clone()
+    };
+    Some((server_tag, app))
 }
 
 pub struct RecordingSchedulerService {
@@ -119,6 +186,9 @@ impl RecordingSchedulerService {
                     }
                     if let Err(e) = self.cleanup_expired_alarm_recordings().await {
                         tracing::error!("[RecordingScheduler] Alarm recording cleanup failed: {}", e);
+                    }
+                    if let Err(e) = self.retry_pending_alarm_recordings().await {
+                        tracing::error!("[RecordingScheduler] Pending alarm retry failed: {}", e);
                     }
                 }
             }
@@ -263,19 +333,18 @@ impl RecordingSchedulerService {
                 &policy.device_tag,
                 &policy.channel_tag,
             );
-            let session_key = alarm_session_key(&stream_key, alarm_type);
 
-            // 持续报警只刷新会话时间，不重复创建录像任务；
-            // 会话结束（显式恢复或超时）后才允许下一次报警重新开始。
+            // 一个流同时只有一个报警会话：持续报警或同一次事件的多种报警类型
+            // 只刷新会话，不重复创建录像任务。
             {
                 let mut active = self.active_alarm_recordings.write().await;
-                if let Some(state) = active.get_mut(&session_key) {
-                    state.last_alarm_at = now;
-                    state.latest_alarm_id = alarm_id;
+                if let Some(state) = active.get_mut(&stream_key) {
+                    state.record_alarm(alarm_id, alarm_type, now);
                     tracing::debug!(
-                        "[RecordingScheduler] Alarm session refreshed: {} (alarm {})",
-                        session_key,
-                        alarm_id
+                        "[RecordingScheduler] Alarm session refreshed: {} (alarm {}, type {})",
+                        stream_key,
+                        alarm_id,
+                        alarm_type
                     );
                     continue;
                 }
@@ -308,8 +377,7 @@ impl RecordingSchedulerService {
             active
                 .iter()
                 .filter(|(_, state)| {
-                    state.alarm_type == alarm_type
-                        && session_matches(&state.stream_key, device_tag, channel_tag)
+                    state.matches_recovery(device_tag, channel_tag, alarm_type)
                 })
                 .map(|(key, _)| key.clone())
                 .collect()
@@ -375,18 +443,17 @@ impl RecordingSchedulerService {
         };
 
         let now = Utc::now();
-        let state = AlarmRecordingState {
-            recording_id: recording.id,
-            stream_key: stream_key.to_string(),
-            alarm_type: alarm_type.to_string(),
-            latest_alarm_id: alarm_id,
-            last_alarm_at: now,
-            recovery_secs: policy.alarm_recovery_secs,
-            post_record_secs: policy.post_record_secs,
-            stop_timer_handle: None,
-        };
+        let state = AlarmRecordingState::new(
+            recording.id,
+            stream_key.to_string(),
+            alarm_type.to_string(),
+            alarm_id,
+            now,
+            policy.alarm_recovery_secs,
+            policy.post_record_secs,
+        );
 
-        let session_key = alarm_session_key(stream_key, alarm_type);
+        let session_key = stream_key.to_string();
         self.active_alarm_recordings
             .write()
             .await
@@ -756,31 +823,31 @@ impl RecordingSchedulerService {
         &self,
         stream_key: &str,
     ) -> anyhow::Result<(String, String)> {
-        let parts: Vec<&str> = stream_key.split('/').collect();
-        let device_tag = parts.first().unwrap_or(&stream_key);
-        let channel_id = parts.get(1).unwrap_or(&"0");
-
-        if let Some(stream) = self
-            .infra
-            .db
-            .streams_cache()
-            .iter()
-            .find(|s| {
-                s.device_tag.as_deref() == Some(device_tag)
-                    && s.channel_tag.as_deref() == Some(channel_id)
-            })
-            .map(|s| s.value().clone())
-        {
-            let app = stream.app.clone();
-            let server_tag = if stream.media_server_tag.is_empty() {
-                "default".to_string()
-            } else {
-                stream.media_server_tag.clone()
-            };
-            return Ok((server_tag, app));
+        if let Some(found) = resolve_stream_media_server(&self.infra.db.streams_cache(), stream_key) {
+            return Ok(found);
         }
 
         Ok(("default".to_string(), "live".to_string()))
+    }
+
+    /// Pending alarm recordings stay pending when the stream was not ready at
+    /// alarm time; retry them on every scheduler tick while the session lives.
+    async fn retry_pending_alarm_recordings(&self) -> anyhow::Result<()> {
+        let targets = {
+            let active = self.active_alarm_recordings.read().await;
+            pending_alarm_targets(&active)
+        };
+
+        for (device_tag, channel_tag) in targets {
+            if let Some(pending) = self
+                .pending_recording_for(&device_tag, &channel_tag, RecordingType::Alarm)
+                .await
+            {
+                self.try_start_pending(&pending).await;
+            }
+        }
+
+        Ok(())
     }
 
     async fn cleanup_expired_alarm_recordings(&self) -> anyhow::Result<()> {
@@ -850,9 +917,44 @@ mod tests {
     use super::*;
     use chrono::TimeZone;
 
+    fn test_state(stream_key: &str, alarm_type: &str) -> AlarmRecordingState {
+        let now = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        AlarmRecordingState::new(
+            7,
+            stream_key.to_string(),
+            alarm_type.to_string(),
+            100,
+            now,
+            300,
+            30,
+        )
+    }
+
     #[test]
-    fn session_key_includes_stream_and_alarm_type() {
-        assert_eq!(alarm_session_key("dev/ch", "motion"), "dev/ch#motion");
+    fn alarm_session_merges_alarm_types_on_same_stream() {
+        let mut state = test_state("dev_chan", "motion");
+        let later = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 5).unwrap();
+
+        state.record_alarm(101, "video_abnormal", later);
+
+        assert_eq!(state.latest_alarm_id, 101);
+        assert_eq!(state.last_alarm_at, later);
+        assert!(state.matches_recovery("dev", Some("chan"), "motion"));
+        assert!(state.matches_recovery("dev", Some("chan"), "video_abnormal"));
+        assert!(!state.matches_recovery("dev", Some("chan"), "intrusion"));
+        assert!(!state.matches_recovery("dev", Some("other"), "motion"));
+    }
+
+    #[test]
+    fn pending_alarm_targets_parses_and_dedupes_stream_keys() {
+        let mut active = HashMap::new();
+        active.insert("dev_chan".to_string(), test_state("dev_chan", "motion"));
+        active.insert("badkey".to_string(), test_state("badkey", "motion"));
+
+        assert_eq!(
+            pending_alarm_targets(&active),
+            vec![("dev".to_string(), "chan".to_string())]
+        );
     }
 
     #[test]
@@ -878,5 +980,56 @@ mod tests {
             last,
             0
         ));
+    }
+
+    #[test]
+    fn session_matches_underscore_stream_key() {
+        assert!(session_matches(
+            "dev_chan",
+            "dev",
+            Some("chan")
+        ));
+        assert!(!session_matches(
+            "dev_chan",
+            "dev",
+            Some("other")
+        ));
+        assert!(session_matches("dev_chan", "dev", None));
+        assert!(!session_matches("dev_chan", "other", None));
+    }
+
+    #[test]
+    fn session_matches_slash_stream_key() {
+        assert!(session_matches(
+            "dev/chan",
+            "dev",
+            Some("chan")
+        ));
+    }
+
+    #[test]
+    fn media_server_lookup_resolves_stream_key_to_cache_key() {
+        let cache = dashmap::DashMap::new();
+        cache.insert(
+            "dev/chan".to_string(),
+            crate::domain::stream::Stream::new(
+                "zlm1".to_string(),
+                "dev".to_string(),
+                "chan".to_string(),
+                "rtp".to_string(),
+                "token".to_string(),
+            ),
+        );
+
+        assert_eq!(
+            resolve_stream_media_server(&cache, "dev_chan"),
+            Some(("zlm1".to_string(), "rtp".to_string()))
+        );
+    }
+
+    #[test]
+    fn media_server_lookup_returns_none_for_unknown_stream() {
+        let cache = dashmap::DashMap::new();
+        assert_eq!(resolve_stream_media_server(&cache, "dev_chan"), None);
     }
 }

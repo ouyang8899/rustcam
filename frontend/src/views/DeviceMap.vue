@@ -148,6 +148,13 @@ const TYPE_COLORS = {
   encoder: '#10b981',
   videoserver: '#ec4899',
   platform: '#06b6d4',
+  alarm: '#f97316',
+  audioinput: '#14b8a6',
+  audiooutput: '#a855f7',
+  videoinput: '#eab308',
+  videooutput: '#f43f5e',
+  videochannel: '#22c55e',
+  storage: '#0ea5e9',
   other: '#9ca3af',
 }
 
@@ -159,6 +166,13 @@ const TYPE_LABELS = {
   encoder: '编码器 Encoder',
   videoserver: '视频服务器',
   platform: '平台设备',
+  alarm: '报警通道',
+  audioinput: '语音输入通道',
+  audiooutput: '语音输出通道',
+  videoinput: '视频输入通道',
+  videooutput: '视频输出通道',
+  videochannel: '视频通道',
+  storage: '视频存储设备',
   other: '其他',
 }
 
@@ -222,6 +236,39 @@ const CAMERA_ICONS = {
     <circle cx="12" cy="12" r="8.6"/>
     <path d="M3.4 12 H20.6"/>
     <ellipse cx="12" cy="12" rx="4" ry="8.6"/>
+  </svg>`,
+  alarm: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M12 3.2 L20.4 8.4 V15.6 L12 20.8 L3.6 15.6 V8.4 Z"/>
+    <path d="M12 8.6 V13.4"/>
+    <circle cx="12" cy="16.2" r="0.9" fill="currentColor" stroke="none"/>
+  </svg>`,
+  audioinput: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="8.6" y="2.8" width="6.8" height="11" rx="3.4"/>
+    <path d="M5.4 11.4 V12.6 A6.6 6.6 0 0 0 12 19.2 A6.6 6.6 0 0 0 18.6 12.6 V11.4"/>
+    <path d="M12 19.2 V21.4 M8.6 21.4 H15.4"/>
+  </svg>`,
+  audiooutput: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M3.4 9.4 H7.4 L12 5.2 V18.8 L7.4 14.6 H3.4 Z"/>
+    <path d="M15.4 9.6 A4 4 0 0 1 15.4 14.4"/>
+    <path d="M18.2 6.8 A7.6 7.6 0 0 1 18.2 17.2"/>
+  </svg>`,
+  videoinput: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="12.4" y="6" width="8.8" height="12" rx="2"/>
+    <path d="M3.4 12 H9.6 M6.8 9.2 L9.6 12 L6.8 14.8"/>
+  </svg>`,
+  videooutput: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="2.8" y="6" width="8.8" height="12" rx="2"/>
+    <path d="M14.4 12 H20.6 M17.2 9.2 L20.6 12 L17.2 14.8"/>
+  </svg>`,
+  videochannel: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="2.6" y="5.4" width="18.8" height="13.2" rx="2"/>
+    <path d="M8.4 5.4 V18.6 M15.6 5.4 V18.6"/>
+    <path d="M10.4 9.8 L13.6 12 L10.4 14.2 Z" fill="currentColor" stroke="none"/>
+  </svg>`,
+  storage: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+    <ellipse cx="12" cy="5.8" rx="7.6" ry="3"/>
+    <path d="M4.4 5.8 V18.2 A7.6 3 0 0 0 19.6 18.2 V5.8"/>
+    <path d="M4.4 12 A7.6 3 0 0 0 19.6 12"/>
   </svg>`,
   other: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
     <rect x="2.5" y="8" width="10" height="7.5" rx="1.6"/>

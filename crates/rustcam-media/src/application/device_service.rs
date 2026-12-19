@@ -502,16 +502,16 @@ impl DeviceService {
                             DeviceStatus::Offline
                         };
 
-                        if !ch.is_video_channel() {
-                            continue;
-                        }
-
                         if let Ok(Some(mut channel)) =
                             infra.db.get_channel(parent_id, &ch.device_id).await
                         {
                             channel.name = ch.name.clone();
                             channel.status = status;
                             channel.extended = Some(extended);
+                            channel.device_type = DeviceType::from_gb28181_code(&ch.device_id);
+                            if ch.device_id.len() >= 13 {
+                                channel.device_type_code = Some(ch.device_id[10..13].to_string());
+                            }
                             if let Err(e) = infra.db.update_channel(&channel).await {
                                 tracing::error!(
                                     "[DeviceService] Update channel {} failed: {}",
@@ -527,7 +527,7 @@ impl DeviceService {
                             );
                             channel.status = status;
                             channel.extended = Some(extended);
-                            channel.device_type = DeviceType::IPC;
+                            channel.device_type = DeviceType::from_gb28181_code(&ch.device_id);
                             if ch.device_id.len() >= 13 {
                                 channel.device_type_code = Some(ch.device_id[10..13].to_string());
                             }
@@ -570,6 +570,8 @@ impl DeviceService {
                 device_tag: event_device_tag,
                 channel_tag,
                 alarm_type,
+                alarm_method,
+                alarm_priority,
                 message,
                 alarm_id,
                 timestamp,
@@ -594,8 +596,8 @@ impl DeviceService {
                     alarm_id: alarm_id.clone(),
                     alarm_type: alarm_type.clone(),
                     alarm_time: *timestamp,
-                    alarm_method: Some(1),
-                    alarm_priority: Some(0),
+                    alarm_method: *alarm_method,
+                    alarm_priority: *alarm_priority,
                     description: Some(message.clone()),
                 };
                 match infra.db.save_alarm(&create_req).await {

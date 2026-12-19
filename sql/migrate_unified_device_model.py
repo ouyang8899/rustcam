@@ -82,14 +82,25 @@ def parse_device_type_from_gb28181(device_tag):
         "112": ("VideoServer", type_code),
         "113": ("Encoder", type_code),
         "118": ("NVR", type_code),
+        "119": ("Storage", type_code),
         "130": ("DVR", type_code),  # HVR
         "131": ("Camera", type_code),
         "132": ("IPC", type_code),
+        "133": ("VideoChannel", type_code),
+        "134": ("Alarm", type_code),
+        "135": ("Alarm", type_code),
+        "136": ("AudioInput", type_code),
+        "137": ("AudioOutput", type_code),
+        "138": ("VideoInput", type_code),
+        "139": ("VideoOutput", type_code),
     }
 
     # Check if platform type (200-216)
     if type_code.startswith("2") or type_code in ("215", "216"):
         return ("Platform", type_code)
+
+    if type_code.isdigit() and 120 <= int(type_code) <= 129:
+        return ("VideoServer", type_code)
 
     return type_mapping.get(type_code, ("Other", type_code))
 

@@ -256,6 +256,9 @@ pub struct Gb28181Adapter {
     tx_seq: u64,
     /// Call-ID of the dialog the current To tag belongs to.
     dialog_call_id: Option<String>,
+    /// Alarm channel (type code 134) advertised by the device catalog. Alarm
+    /// notifications are subscribed on this channel, not on the device id.
+    pub alarm_channel_tag: Option<String>,
 }
 
 /// Header values taken from the request that is being answered. A response has
@@ -375,6 +378,7 @@ impl Gb28181Adapter {
             tx_cache: HashMap::new(),
             tx_seq: 0,
             dialog_call_id: None,
+            alarm_channel_tag: None,
         }
     }
 
@@ -859,6 +863,7 @@ impl Gb28181Adapter {
         let to_uri = format!("{}@{}", channel_id, device_addr);
         let from_uri = format!("{}@{}:{}", server_gb_id, server_ip, server_port);
         let from_tag = uuid::Uuid::new_v4().to_string().replace("-", "");
+        let contact = self.platform_contact_uri();
 
         format!(
             "MESSAGE sip:{to_uri} SIP/2.0\r\n\
@@ -867,6 +872,7 @@ impl Gb28181Adapter {
              To: <sip:{to_uri}>\r\n\
              Call-ID: {call_id}\r\n\
              CSeq: {sn} MESSAGE\r\n\
+             Contact: <{contact}>\r\n\
              Content-Type: Application/MANSCDP+xml\r\n\
              Max-Forwards: 70\r\n\
              User-Agent: {user_agent}\r\n\
@@ -877,6 +883,7 @@ impl Gb28181Adapter {
             via = via,
             from_uri = from_uri,
             from_tag = from_tag,
+            contact = contact,
             server_gb_domain = server_gb_domain,
             call_id = call_id,
             sn = sn,
@@ -961,6 +968,7 @@ impl Gb28181Adapter {
             .header("to", &to_name_addr.to_string())
             .header("call-id", &call_id)
             .header("CSeq", &format!("{} MESSAGE", sn))
+            .header("contact", &format!("<{}>", self.platform_contact_uri()))
             .header("content-type", "Application/MANSCDP+xml")
             .header("user-agent", GB28181_USER_AGENT)
             .set_body(&body);
@@ -1053,6 +1061,19 @@ impl Gb28181Adapter {
         } else {
             Gb28181Version::Gb2016
         }
+    }
+
+    fn platform_contact_uri(&self) -> String {
+        let server = &self.deps.config.signaling_server;
+        let (port, transport) = match self.transport {
+            TransportType::Tcp => (server.tcp_signaling_port, "tcp"),
+            TransportType::Udp => (server.udp_signaling_port, "udp"),
+            _ => unreachable!("GB28181 only supports TCP and UDP transport"),
+        };
+        format!(
+            "sip:{}@{}:{};transport={}",
+            server.server_gb_id, server.bind_ip, port, transport
+        )
     }
 
     fn via_header(&self, branch: &str) -> String {
@@ -1200,9 +1221,10 @@ impl Gb28181Adapter {
                     .map(|t| format!(";tag={}", t))
                     .unwrap_or_default()
             });
-        let contact_line = contact_override
-            .map(|c| format!("Contact: <{}>\r\n", c))
-            .unwrap_or_default();
+        let contact_line = match contact_override {
+            Some(c) => format!("Contact: <{}>\r\n", c),
+            None => format!("Contact: <{}>\r\n", self.platform_contact_uri()),
+        };
         let call_id = call_id_override
             .unwrap_or_else(|| self.call_id.as_deref().unwrap_or("rustcam-call-id"));
 
@@ -2077,6 +2099,13 @@ impl Gb28181Adapter {
                             e
                         );
                     }
+                    if let Err(e) = self.arm_device_guard().await {
+                        tracing::warn!(
+                            "[GB28181] Failed to send GuardCmd SetGuard to {}: {}",
+                            device_id,
+                            e
+                        );
+                    }
                     SignalEvent::DeviceRegister {
                         device_id: internal_id,
                         device_tag,
@@ -2278,6 +2307,30 @@ impl Gb28181Adapter {
                 );
             }
             self.set_registration_state(RegistrationState::Registered);
+            if let Some(alarm_tag) = Self::alarm_channel_of(&channels) {
+                let has_subscription = {
+                    let subs = self.subscriptions.read().await;
+                    subs.values().any(|sub| {
+                        sub.direction == SubscriptionDirection::Outbound
+                            && sub.event_type == "alarm"
+                    })
+                };
+                if Self::alarm_subscription_needed(
+                    self.alarm_channel_tag.as_deref(),
+                    &alarm_tag,
+                    has_subscription,
+                ) {
+                    self.alarm_channel_tag = Some(alarm_tag.clone());
+                    if let Err(e) = self.subscribe_alarm().await {
+                        tracing::warn!(
+                            "[GB28181] Failed to subscribe alarm channel {} for {}: {}",
+                            alarm_tag,
+                            device_tag,
+                            e
+                        );
+                    }
+                }
+            }
             return (
                 Some(SignalEvent::CatalogResponse {
                     device_id: self.device_id_i64(),
@@ -2303,6 +2356,25 @@ impl Gb28181Adapter {
         if let Some(alarm_event) = self.parse_alarm_event(body) {
             return (
                 Some(alarm_event),
+                Some(self.build_sip_response_only_headers_with_to(
+                    200,
+                    "OK",
+                    &via_branch,
+                    &cseq,
+                    Some(&request_from_uri),
+                    request_from_tag.as_deref(),
+                    Some(&request_to_uri),
+                    None,
+                    None,
+                    Some(&call_id),
+                    None,
+                )),
+            );
+        }
+
+        if body.contains("<Response>") && body.contains("DeviceControl") {
+            return (
+                None,
                 Some(self.build_sip_response_only_headers_with_to(
                     200,
                     "OK",
@@ -2564,6 +2636,14 @@ impl Gb28181Adapter {
             );
         }
 
+        if !body.contains("Keepalive") {
+            tracing::warn!(
+                "[GB28181] Unrecognised MESSAGE body from {}, body: {}",
+                device_tag,
+                Self::body_summary(body)
+            );
+        }
+
         match self.registration_state {
             RegistrationState::Init => {
                 tracing::warn!(
@@ -2611,7 +2691,17 @@ impl Gb28181Adapter {
     ) -> (Option<SignalEvent>, Option<String>) {
         let req = self.build_request_headers(headers);
 
+        self.resolve_device_identity(headers).await;
+
         let event = self.parse_alarm_event(body);
+
+        if event.is_none() && Self::looks_like_alarm(body) {
+            tracing::warn!(
+                "[GB28181] Unrecognised alarm notification from {}, body: {}",
+                self.device_tag_str(),
+                Self::body_summary(body)
+            );
+        }
 
         let subscription_state = Self::get_header(headers, "Subscription-State")
             .unwrap_or_default()
@@ -3186,6 +3276,7 @@ impl Gb28181Adapter {
             .await
             .insert(sub_key, subscription);
 
+        let contact = self.platform_contact_uri();
         let resp = format!(
             "SIP/2.0 200 OK\r\n\
              Via: {}\r\n\
@@ -3194,7 +3285,7 @@ impl Gb28181Adapter {
              Call-ID: {}\r\n\
              CSeq: {} SUBSCRIBE\r\n\
              Expires: {}\r\n\
-             Contact: <sip:{}>\r\n\
+             Contact: <{}>\r\n\
              User-Agent: {}\r\n\
              Content-Length: 0\r\n\r\n",
             self.via_header(&via_branch),
@@ -3204,7 +3295,7 @@ impl Gb28181Adapter {
             Self::get_header(headers, "Call-ID").unwrap_or_default(),
             cseq,
             expires,
-            device_tag,
+            contact,
             GB28181_USER_AGENT
         );
 
@@ -3365,12 +3456,7 @@ impl Gb28181Adapter {
                                 let to_hdr = Self::get_header(headers, "To").unwrap_or_default();
                                 let (to_uri, _) = Self::parse_from_to_uri_and_tag(&to_hdr);
 
-                                let contact_uri = format!(
-                                    "sip:{}@{}:{}",
-                                    self.deps.config.signaling_server.server_gb_id,
-                                    self.deps.config.signaling_server.rtp_bind_addr,
-                                    self.deps.config.signaling_server.udp_signaling_port
-                                );
+                                let contact_uri = self.platform_contact_uri();
 
                                 let call_id = Self::get_header(headers, "Call-ID")
                                     .unwrap_or_else(|| self.call_id_str());
@@ -3546,12 +3632,7 @@ impl Gb28181Adapter {
 
                                 let to_hdr = Self::get_header(headers, "To").unwrap_or_default();
                                 let (to_uri, _) = Self::parse_from_to_uri_and_tag(&to_hdr);
-                                let contact_uri = format!(
-                                    "sip:{}@{}:{}",
-                                    self.deps.config.signaling_server.server_gb_id,
-                                    self.deps.config.signaling_server.rtp_bind_addr,
-                                    self.deps.config.signaling_server.tcp_signaling_port
-                                );
+                                let contact_uri = self.platform_contact_uri();
                                 let call_id = Self::get_header(headers, "Call-ID")
                                     .unwrap_or_else(|| self.call_id_str());
                                 let from_hdr =
@@ -3713,12 +3794,7 @@ impl Gb28181Adapter {
 
                                 let to_hdr = Self::get_header(headers, "To").unwrap_or_default();
                                 let (to_uri, _) = Self::parse_from_to_uri_and_tag(&to_hdr);
-                                let contact_uri = format!(
-                                    "sip:{}@{}:{}",
-                                    self.deps.config.signaling_server.server_gb_id,
-                                    self.deps.config.signaling_server.rtp_bind_addr,
-                                    self.deps.config.signaling_server.tcp_signaling_port
-                                );
+                                let contact_uri = self.platform_contact_uri();
                                 let call_id = Self::get_header(headers, "Call-ID")
                                     .unwrap_or_else(|| self.call_id_str());
                                 let from_hdr =
@@ -3874,6 +3950,27 @@ impl Gb28181Adapter {
         Ok(())
     }
 
+    fn build_guard_control_xml(device_tag: &str, sn: u32) -> String {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<Control><CmdType>DeviceControl</CmdType><SN>{}</SN><DeviceID>{}</DeviceID><GuardCmd>SetGuard</GuardCmd></Control>"#,
+            sn, device_tag
+        )
+    }
+
+    /// A device stays disarmed until the platform sends `GuardCmd SetGuard`,
+    /// and disarmed devices do not push alarm NOTIFY messages.
+    async fn arm_device_guard(&mut self) -> Result<()> {
+        let device_tag = self.device_tag_str();
+        if device_tag.is_empty() {
+            return Err(AppError::Internal("device tag missing".to_string()));
+        }
+        let sn = self.seq.fetch_add(1, Ordering::SeqCst);
+        let body = Self::build_guard_control_xml(&device_tag, sn);
+        let message = self.build_ptz_message(&device_tag, &body);
+        self.send(message.as_bytes()).await
+    }
+
     fn build_alarm_subscribe_request(
         &self,
         device_tag: &str,
@@ -3923,6 +4020,7 @@ impl Gb28181Adapter {
             Some(tag) => format!("<sip:{to_uri}>;tag={tag}"),
             None => format!("<sip:{to_uri}>"),
         };
+        let contact = self.platform_contact_uri();
 
         format!(
             "SUBSCRIBE sip:{to_uri} SIP/2.0\r\n\
@@ -3932,7 +4030,7 @@ impl Gb28181Adapter {
              To: {to_header}\r\n\
              Call-ID: {call_id}\r\n\
              CSeq: {cseq} SUBSCRIBE\r\n\
-             Contact: <sip:{from_uri}>\r\n\
+             Contact: <{contact}>\r\n\
              Event: presence\r\n\
              Accept: Application/MANSCDP+xml\r\n\
              Expires: {expires}\r\n\
@@ -3947,6 +4045,7 @@ impl Gb28181Adapter {
             server_gb_domain = server_gb_domain,
             from_tag = from_tag,
             to_header = to_header,
+            contact = contact,
             call_id = call_id,
             cseq = cseq,
             expires = expires,
@@ -3961,6 +4060,9 @@ impl Gb28181Adapter {
     /// GB28181 alarm subscriptions use `Event: presence` together with an
     /// `Alarm` query body; the device answers with `NOTIFY` messages that carry
     /// an `Alarm` notification body.
+    ///
+    /// The subscription is addressed to the alarm channel (type code 134) when
+    /// the device catalog advertises one, and to the device id otherwise.
     async fn subscribe_alarm(&mut self) -> Result<()> {
         let device_tag = self.device_tag_str();
         if device_tag.is_empty() {
@@ -3974,13 +4076,14 @@ impl Gb28181Adapter {
             .await
             .ok_or_else(|| AppError::NotFound(format!("Device not found: {}", device_tag)))?;
 
+        let target = self.alarm_subscribe_target();
         let sn = self.seq.fetch_add(1, Ordering::SeqCst);
         let call_id = uuid::Uuid::new_v4().to_string().replace("-", "");
         let from_tag = uuid::Uuid::new_v4().to_string().replace("-", "");
         let expires = DEFAULT_ALARM_SUBSCRIBE_EXPIRES;
 
         let request = self.build_alarm_subscribe_request(
-            &device_tag,
+            &target,
             &device.host,
             device.port,
             &call_id,
@@ -4008,8 +4111,60 @@ impl Gb28181Adapter {
             self.device_id_i64(),
             "alarm",
         );
-        self.subscriptions.write().await.insert(key, subscription);
+        let mut subs = self.subscriptions.write().await;
+        subs.retain(|_, sub| {
+            !(sub.direction == SubscriptionDirection::Outbound && sub.event_type == "alarm")
+        });
+        subs.insert(key, subscription);
         Ok(())
+    }
+
+    /// The alarm channel (type code 134) advertised by the device catalog.
+    fn alarm_channel_of(channels: &[CatalogChannel]) -> Option<String> {        channels
+            .iter()
+            .find(|c| c.is_alarm_channel())
+            .map(|c| c.device_id.clone())
+    }
+
+    /// Whether the alarm subscription has to be established for a catalog that
+    /// advertises `detected`: either the alarm channel changed, or the previous
+    /// subscription is gone (the device terminated it).
+    fn alarm_subscription_needed(
+        current: Option<&str>,
+        detected: &str,
+        has_subscription: bool,
+    ) -> bool {
+        current != Some(detected) || !has_subscription
+    }
+
+    /// Channel the alarm subscription is addressed to.
+    fn alarm_subscribe_target(&self) -> String {
+        self.alarm_channel_tag
+            .clone()
+            .unwrap_or_else(|| self.device_tag_str())
+    }
+
+    /// Identifies the device behind an inbound request that arrived before the
+    /// REGISTER of that flow was processed.
+    ///
+    /// An alarm notification may reach the platform on a flow the device has
+    /// not registered on yet (a new TCP connection, or the UDP flow of a
+    /// device that registered over TCP). Without the device tag the alarm
+    /// would be filed under device 0.
+    async fn resolve_device_identity(&mut self, headers: &[(String, String)]) {
+        if self.device_tag.is_some() {
+            return;
+        }
+        let tag = Self::get_header(headers, "From")
+            .map(|v| Self::parse_sip_uri(&v))
+            .filter(|v| !v.is_empty() && v != "unknown");
+        let Some(tag) = tag else {
+            return;
+        };
+        self.device_tag = Some(tag.clone());
+        if let Some(device) = self.deps.device_lookup.find_by_tag(&tag).await {
+            self.device_id = Some(device.id);
+        }
     }
 
     /// Refresh the platform side subscriptions that reached half of their lifetime.
@@ -4034,7 +4189,7 @@ impl Gb28181Adapter {
             }
             let cseq = sub.cseq + 1;
             let request = self.build_alarm_subscribe_request(
-                &device_tag,
+                &self.alarm_subscribe_target(),
                 &sub.remote_host,
                 sub.remote_port,
                 &sub.call_id,
@@ -4065,6 +4220,22 @@ impl Gb28181Adapter {
         refreshed
     }
 
+    /// Whether a body looks like an alarm report, even when it does not match
+    /// the format [`Self::parse_alarm_event`] understands.
+    fn looks_like_alarm(body: &str) -> bool {
+        body.contains("Alarm") || body.contains("alarm")
+    }
+
+    /// Single line excerpt of a body, for log messages.
+    fn body_summary(body: &str) -> String {
+        let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
+        if flat.len() > 400 {
+            format!("{}...", &flat[..400])
+        } else {
+            flat
+        }
+    }
+
     fn parse_alarm_event(&self, body: &str) -> Option<SignalEvent> {
         if !(body.contains("<CmdType>Alarm</CmdType>")
             || body.contains("<AlarmNotify>")
@@ -4073,10 +4244,16 @@ impl Gb28181Adapter {
             return None;
         }
 
-        let alarm_type =
-            Self::parse_xml_field(body, "AlarmType").unwrap_or_else(|| "unknown".to_string());
+        let alarm_method =
+            Self::parse_xml_field(body, "AlarmMethod").and_then(|v| v.parse::<i32>().ok());
+        let alarm_type = Self::normalize_alarm_type(
+            alarm_method,
+            Self::parse_xml_field(body, "AlarmType").as_deref(),
+        );
         let timestamp = Self::parse_alarm_time(body);
         let channel_tag = self.parse_alarm_channel(body);
+        let alarm_priority =
+            Self::parse_xml_field(body, "AlarmPriority").and_then(|v| v.parse::<i32>().ok());
 
         let status = Self::parse_xml_field(body, "AlarmStatus").map(|s| s.to_ascii_lowercase());
         if matches!(status.as_deref(), Some("end")) {
@@ -4101,10 +4278,59 @@ impl Gb28181Adapter {
             device_tag: self.device_tag.clone(),
             channel_tag,
             alarm_type,
+            alarm_method,
+            alarm_priority,
             message: alarm_msg,
             alarm_id,
             timestamp,
         })
+    }
+
+    /// Translates the numeric GB28181 AlarmType into the semantic names the
+    /// platform and recording policies use. The meaning depends on AlarmMethod.
+    fn normalize_alarm_type(method: Option<i32>, raw: Option<&str>) -> String {
+        let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return match method {
+                Some(2) => "external".to_string(),
+                _ => "unknown".to_string(),
+            };
+        };
+
+        match raw.to_ascii_lowercase().as_str() {
+            "motion" | "motiondetect" | "motiondetection" | "vmd" => return "motion".to_string(),
+            "videoloss" => return "video_loss".to_string(),
+            "tamperdetect" | "tamper" => return "tamper".to_string(),
+            "external" | "alarmin" => return "external".to_string(),
+            _ => {}
+        }
+
+        let Ok(code) = raw.parse::<i32>() else {
+            return raw.to_string();
+        };
+        let mapped = match (method, code) {
+            (Some(5), 1) => "manual_video",
+            (Some(5), 2) => "motion",
+            (Some(5), 3) => "left_object",
+            (Some(5), 4) => "object_removal",
+            (Some(5), 5) => "tripwire",
+            (Some(5), 6) => "intrusion",
+            (Some(5), 7) => "retrograde",
+            (Some(5), 8) => "loitering",
+            (Some(5), 9) => "traffic",
+            (Some(5), 10) => "density",
+            (Some(5), 11) => "video_abnormal",
+            (Some(5), 12) => "fast_move",
+            (Some(5), 13) => "occlusion",
+            (Some(2), 1) => "video_loss",
+            (Some(2), 2) => "device_tamper",
+            (Some(2), 3) => "disk_full",
+            (Some(2), 4) => "high_temp",
+            (Some(2), 5) => "low_temp",
+            (Some(6), 1) => "disk_fault",
+            (Some(6), 2) => "fan_fault",
+            _ => return raw.to_string(),
+        };
+        mapped.to_string()
     }
 
     fn parse_alarm_time(body: &str) -> DateTime<Utc> {
@@ -4134,11 +4360,7 @@ impl Gb28181Adapter {
             return Some(channel);
         }
 
-        let device_id = Self::parse_xml_field(body, "DeviceID")?;
-        match self.device_tag.as_deref() {
-            Some(tag) if tag != device_id => Some(device_id),
-            _ => None,
-        }
+        Self::parse_xml_field(body, "DeviceID")
     }
 
     fn subscription_needs_refresh(sub: &Subscription, now: chrono::DateTime<chrono::Utc>) -> bool {
@@ -4332,6 +4554,7 @@ impl Gb28181Adapter {
              To: <sip:{to_uri}>\r\n\
              Call-ID: {call_id}\r\n\
              CSeq: {sn} INVITE\r\n\
+             Contact: <{contact}>\r\n\
              User-Agent: {user_agent}\r\n\
              Subject: {subject}\r\n\
              Content-Type: application/sdp\r\n\
@@ -4342,6 +4565,7 @@ impl Gb28181Adapter {
             via = via,
             from_uri = from_uri,
             from_tag = from_tag,
+            contact = self.platform_contact_uri(),
             call_id = call_id,
             sn = sn,
             subject = subject,
@@ -4501,6 +4725,7 @@ impl Gb28181Adapter {
              To: <sip:{to_uri}>\r\n\
              Call-ID: {call_id}\r\n\
              CSeq: {sn} INVITE\r\n\
+             Contact: <{contact}>\r\n\
              User-Agent: {user_agent}\r\n\
              Subject: {subject}\r\n\
              Content-Type: application/sdp\r\n\
@@ -4511,6 +4736,7 @@ impl Gb28181Adapter {
             via = via,
             from_uri = from_uri,
             from_tag = from_tag,
+            contact = self.platform_contact_uri(),
             call_id = call_id,
             sn = sn,
             subject = subject,
@@ -4889,6 +5115,7 @@ impl SignalAdapter for Gb28181Adapter {
              To: <sip:{to_uri}>;tag={to_tag}\r\n\
              Call-ID: {call_id}\r\n\
              CSeq: {sn} NOTIFY\r\n\
+             Contact: <{contact}>\r\n\
              User-Agent: {user_agent}\r\n\
              Event: {event_type}\r\n\
              Content-Type: Application/MANSCDP+xml\r\n\
@@ -4901,6 +5128,7 @@ impl SignalAdapter for Gb28181Adapter {
             server_gb_domain = server_gb_domain,
             from_tag = from_tag,
             to_tag = to_tag,
+            contact = self.platform_contact_uri(),
             call_id = call_id,
             sn = sn,
             event_type = event_type,
@@ -5032,6 +5260,7 @@ impl Gb28181Adapter {
              To: <sip:{to_uri}>\r\n\
              Call-ID: {call_id}\r\n\
              CSeq: {sn} REGISTER\r\n\
+             Contact: <{contact}>\r\n\
              User-Agent: {user_agent}\r\n\
              Expires: 0\r\n\
              Content-Length: 0\r\n\r\n",
@@ -5040,6 +5269,7 @@ impl Gb28181Adapter {
             from_uri = from_uri,
             server_gb_domain = server_gb_domain,
             from_tag = from_tag,
+            contact = self.platform_contact_uri(),
             call_id = call_id,
             sn = sn,
             user_agent = GB28181_USER_AGENT
@@ -5101,6 +5331,7 @@ impl Gb28181Adapter {
              To: <{to_uri}>\r\n\
              Call-ID: {call_id}\r\n\
              CSeq: {sn} MESSAGE\r\n\
+             Contact: <{contact}>\r\n\
              Content-Type: Application/MANSCDP+xml\r\n\
              User-Agent: {user_agent}\r\n\
              Content-Length: {content_len}\r\n\
@@ -5111,6 +5342,7 @@ impl Gb28181Adapter {
             from_uri = from_uri,
             server_gb_domain = server_gb_domain,
             from_tag = from_tag,
+            contact = self.platform_contact_uri(),
             call_id = call_id,
             sn = sn,
             content_len = content.len(),
@@ -7274,6 +7506,237 @@ mod tests {
     }
 
     #[test]
+    fn test_build_guard_control_xml() {
+        let xml = Gb28181Adapter::build_guard_control_xml("12010100001320000011", 7);
+
+        assert!(xml.contains("<CmdType>DeviceControl</CmdType>"));
+        assert!(xml.contains("<SN>7</SN>"));
+        assert!(xml.contains("<DeviceID>12010100001320000011</DeviceID>"));
+        assert!(xml.contains("<GuardCmd>SetGuard</GuardCmd>"));
+    }
+
+    #[tokio::test]
+    async fn test_arm_device_guard_sends_set_guard_message() {
+        use tokio::io::AsyncReadExt;
+
+        let deps = ProtocolDeps::for_test();
+        let mut adapter = Gb28181Adapter::new(deps, Arc::new(|_, _| {}), Arc::new(|_| {}));
+        adapter.device_tag = Some("12010100001320000011".to_string());
+        adapter.remote_addr = Some("192.168.1.211:5060".parse().unwrap());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, accepted) =
+            tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+        let client = client.unwrap();
+        let (server, _peer) = accepted.unwrap();
+        let (_server_read, write_half) = server.into_split();
+        adapter.set_tcp_write(write_half);
+
+        adapter.arm_device_guard().await.unwrap();
+
+        let mut client_read = client.into_split().0;
+        let mut buf = vec![0u8; 4096];
+        let n = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            client_read.read(&mut buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let sent = String::from_utf8_lossy(&buf[..n]);
+        assert!(
+            sent.starts_with("MESSAGE sip:12010100001320000011@192.168.1.211:5060 SIP/2.0"),
+            "got: {}",
+            sent
+        );
+        assert!(sent.contains("<CmdType>DeviceControl</CmdType>"), "got: {}", sent);
+        assert!(sent.contains("<DeviceID>12010100001320000011</DeviceID>"), "got: {}", sent);
+        assert!(sent.contains("<GuardCmd>SetGuard</GuardCmd>"), "got: {}", sent);
+    }
+
+    #[tokio::test]
+    async fn test_device_control_response_is_acknowledged_without_event() {
+        let deps = ProtocolDeps::for_test();
+        let mut adapter = Gb28181Adapter::new(deps, Arc::new(|_, _| {}), Arc::new(|_| {}));
+        adapter.device_tag = Some("12010100001320000011".to_string());
+        adapter.device_id = Some(5);
+        adapter.transport = TransportType::Udp;
+        adapter.set_registration_state(RegistrationState::Registered);
+
+        let headers = vec![
+            (
+                "Via".to_string(),
+                "SIP/2.0/UDP 192.168.1.211:5060;branch=z9hG4bKdc1".to_string(),
+            ),
+            (
+                "From".to_string(),
+                "<sip:12010100001320000011@3101150000>;tag=devtag".to_string(),
+            ),
+            (
+                "To".to_string(),
+                "<sip:31011500001000000001@192.168.1.7:5060>;tag=platform".to_string(),
+            ),
+            ("Call-ID".to_string(), "dc-call-1".to_string()),
+            ("CSeq".to_string(), "20 MESSAGE".to_string()),
+        ];
+        let body = r#"<?xml version="1.0" encoding="GB2312"?>
+<Response>
+<CmdType>DeviceControl</CmdType>
+<SN>7</SN>
+<DeviceID>12010100001320000011</DeviceID>
+<Result>OK</Result>
+</Response>"#;
+
+        let (event, response) = adapter.handle_message(&headers, body).await;
+
+        assert!(event.is_none(), "DeviceControl response must not become an event: {:?}", event);
+        let response = response.expect("DeviceControl response must be acknowledged");
+        assert!(response.starts_with("SIP/2.0 200 OK\r\n"), "got: {}", response);
+        assert!(response.contains("Call-ID: dc-call-1\r\n"), "got: {}", response);
+        assert!(
+            response.contains("Contact: <sip:31011500001000000001@0.0.0.0:5061;transport=udp>\r\n"),
+            "got: {}",
+            response
+        );
+    }
+
+    #[test]
+    fn test_platform_contact_uri_follows_signaling_transport() {
+        let deps = ProtocolDeps::for_test();
+        let mut adapter = Gb28181Adapter::new(deps, Arc::new(|_, _| {}), Arc::new(|_| {}));
+
+        adapter.transport = TransportType::Tcp;
+        assert_eq!(
+            adapter.platform_contact_uri(),
+            "sip:31011500001000000001@0.0.0.0:5060;transport=tcp"
+        );
+
+        adapter.transport = TransportType::Udp;
+        assert_eq!(
+            adapter.platform_contact_uri(),
+            "sip:31011500001000000001@0.0.0.0:5061;transport=udp"
+        );
+    }
+
+    #[test]
+    fn test_alarm_subscribe_contact_carries_signaling_transport() {
+        let deps = ProtocolDeps::for_test();
+        let mut adapter = Gb28181Adapter::new(deps, Arc::new(|_, _| {}), Arc::new(|_| {}));
+
+        adapter.transport = TransportType::Tcp;
+        let tcp = adapter.build_alarm_subscribe_request(
+            "12010100001320000011",
+            "192.168.1.211",
+            5060,
+            "cid-tcp",
+            "ftag",
+            None,
+            1,
+            3600,
+        );
+        assert!(
+            tcp.contains("Contact: <sip:31011500001000000001@0.0.0.0:5060;transport=tcp>\r\n"),
+            "got: {}",
+            tcp
+        );
+
+        adapter.transport = TransportType::Udp;
+        let udp = adapter.build_alarm_subscribe_request(
+            "12010100001320000011",
+            "192.168.1.211",
+            5060,
+            "cid-udp",
+            "ftag",
+            None,
+            1,
+            3600,
+        );
+        assert!(
+            udp.contains("Contact: <sip:31011500001000000001@0.0.0.0:5061;transport=udp>\r\n"),
+            "got: {}",
+            udp
+        );
+    }
+
+    #[test]
+    fn test_platform_message_contact_carries_signaling_transport() {
+        let deps = ProtocolDeps::for_test();
+        let mut adapter = Gb28181Adapter::new(deps, Arc::new(|_, _| {}), Arc::new(|_| {}));
+        adapter.device_tag = Some("12010100001320000011".to_string());
+        adapter.remote_addr = Some("192.168.1.211:5060".parse().unwrap());
+
+        adapter.transport = TransportType::Tcp;
+        let tcp = adapter.build_ptz_message("12010100001320000011", "<Control/>");
+        assert!(
+            tcp.contains("Contact: <sip:31011500001000000001@0.0.0.0:5060;transport=tcp>\r\n"),
+            "got: {}",
+            tcp
+        );
+
+        adapter.transport = TransportType::Udp;
+        let udp = adapter.build_ptz_message("12010100001320000011", "<Control/>");
+        assert!(
+            udp.contains("Contact: <sip:31011500001000000001@0.0.0.0:5061;transport=udp>\r\n"),
+            "got: {}",
+            udp
+        );
+    }
+
+    #[test]
+    fn test_catalog_query_contact_carries_signaling_transport() {
+        let deps = ProtocolDeps::for_test();
+        let mut adapter = Gb28181Adapter::new(deps, Arc::new(|_, _| {}), Arc::new(|_| {}));
+        adapter.device_tag = Some("12010100001320000011".to_string());
+        adapter.remote_addr = Some("192.168.1.211:5060".parse().unwrap());
+        adapter.transport = TransportType::Tcp;
+
+        let message = String::from_utf8(adapter.build_catalog_query()).unwrap();
+        assert!(
+            message.contains("Contact: <sip:31011500001000000001@0.0.0.0:5060;transport=tcp>\r\n"),
+            "got: {}",
+            message
+        );
+    }
+
+    #[tokio::test]
+    async fn test_subscribe_ok_response_contact_carries_signaling_transport() {
+        let deps = ProtocolDeps::for_test();
+        let mut adapter = Gb28181Adapter::new(deps, Arc::new(|_, _| {}), Arc::new(|_| {}));
+        adapter.device_tag = Some("12010100001320000011".to_string());
+        adapter.device_id = Some(5);
+        adapter.transport = TransportType::Tcp;
+        adapter.set_registration_state(RegistrationState::Registered);
+
+        let headers = vec![
+            (
+                "Via".to_string(),
+                "SIP/2.0/TCP 192.168.1.211:51387;branch=z9hG4bKsub1".to_string(),
+            ),
+            (
+                "From".to_string(),
+                "<sip:12010100001320000011@3101150000>;tag=dev1".to_string(),
+            ),
+            (
+                "To".to_string(),
+                "<sip:31011500001000000001@192.168.1.7:5060>".to_string(),
+            ),
+            ("Call-ID".to_string(), "sub-call-1".to_string()),
+            ("CSeq".to_string(), "21 SUBSCRIBE".to_string()),
+            ("Event".to_string(), "presence".to_string()),
+            ("Expires".to_string(), "3600".to_string()),
+        ];
+
+        let (_event, response) = adapter.handle_subscribe(&headers, "").await;
+        let response = response.expect("SUBSCRIBE must be acknowledged");
+        assert!(
+            response.contains("Contact: <sip:31011500001000000001@0.0.0.0:5060;transport=tcp>\r\n"),
+            "got: {}",
+            response
+        );
+    }
+
+    #[test]
     fn test_parse_alarm_start_carries_alarm_id_and_local_time() {
         let deps = ProtocolDeps::for_test();
         let mut adapter = Gb28181Adapter::new(deps, Arc::new(|_, _| {}), Arc::new(|_| {}));
@@ -7307,12 +7770,16 @@ mod tests {
                 alarm_id,
                 channel_tag,
                 alarm_type,
+                alarm_method,
+                alarm_priority,
                 timestamp,
                 ..
             } => {
                 assert_eq!(alarm_id.as_deref(), Some("alarm-20261115-0001"));
-                assert_eq!(channel_tag, None);
-                assert_eq!(alarm_type, "MotionDetect");
+                assert_eq!(channel_tag.as_deref(), Some("34020000001320000001"));
+                assert_eq!(alarm_type, "motion");
+                assert_eq!(alarm_method, Some(5));
+                assert_eq!(alarm_priority, Some(2));
                 assert_eq!(timestamp, expected);
             }
             other => panic!("unexpected event: {:?}", other),
@@ -7399,8 +7866,8 @@ mod tests {
                 ..
             } => {
                 assert_eq!(device_tag, "34020000001320000001");
-                assert_eq!(channel_tag, None);
-                assert_eq!(alarm_type, "MotionDetect");
+                assert_eq!(channel_tag.as_deref(), Some("34020000001320000001"));
+                assert_eq!(alarm_type, "motion");
                 assert_eq!(timestamp, expected);
             }
             other => panic!("unexpected event: {:?}", other),
@@ -7461,8 +7928,180 @@ mod tests {
             } => {
                 assert_eq!(device_id, "42");
                 assert_eq!(channel_tag, Some("12010100001310000011".to_string()));
-                assert_eq!(alarm_type, "2");
+                assert_eq!(alarm_type, "motion");
                 assert_eq!(message, "Motion detected");
+            }
+            other => panic!("unexpected event: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_parse_hikvision_vmd_notify_uses_device_id_as_video_channel() {
+        let deps = ProtocolDeps::for_test();
+        let mut adapter = Gb28181Adapter::new(deps, Arc::new(|_, _| {}), Arc::new(|_| {}));
+        adapter.device_tag = Some("12010100001320000011".to_string());
+        adapter.device_id = Some(5);
+
+        let body = r#"<?xml version="1.0" encoding="GB2312"?>
+<Notify>
+<CmdType>Alarm</CmdType>
+<SN>145</SN>
+<DeviceID>12010100001320000011</DeviceID>
+<AlarmPriority>4</AlarmPriority>
+<AlarmMethod>5</AlarmMethod>
+<AlarmTime>2026-12-19T20:18:19</AlarmTime>
+<Info>
+<AlarmType>2</AlarmType>
+</Info>
+</Notify>"#;
+
+        let event = adapter.parse_alarm_event(body).expect("alarm event");
+        match event {
+            SignalEvent::Alarm {
+                device_id,
+                device_tag,
+                channel_tag,
+                alarm_type,
+                alarm_method,
+                alarm_priority,
+                alarm_id,
+                message,
+                ..
+            } => {
+                assert_eq!(device_id, "5");
+                assert_eq!(device_tag.as_deref(), Some("12010100001320000011"));
+                assert_eq!(channel_tag.as_deref(), Some("12010100001320000011"));
+                assert_eq!(alarm_type, "motion");
+                assert_eq!(alarm_method, Some(5));
+                assert_eq!(alarm_priority, Some(4));
+                assert_eq!(alarm_id, None);
+                assert_eq!(message, "");
+            }
+            other => panic!("unexpected event: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_alarm_subscription_is_needed_when_channel_changed_or_subscription_gone() {
+        let alarm = "12010100001340000011";
+
+        assert!(
+            Gb28181Adapter::alarm_subscription_needed(None, alarm, false),
+            "first catalog: no channel known yet"
+        );
+        assert!(
+            Gb28181Adapter::alarm_subscription_needed(Some(alarm), alarm, false),
+            "device terminated the subscription: it has to be re-established"
+        );
+        assert!(
+            Gb28181Adapter::alarm_subscription_needed(Some("12010100001370000011"), alarm, true),
+            "the device advertises another alarm channel"
+        );
+        assert!(
+            !Gb28181Adapter::alarm_subscription_needed(Some(alarm), alarm, true),
+            "the subscription is still alive: subscribing again would be noise"
+        );
+    }
+
+    #[test]
+    fn test_alarm_channel_detected_from_catalog() {
+        let deps = ProtocolDeps::for_test();
+        let adapter = Gb28181Adapter::new(deps, Arc::new(|_, _| {}), Arc::new(|_| {}));
+        let body = r#"<Response><CmdType>Catalog</CmdType><SN>1</SN>
+<DeviceID>12010100001320000011</DeviceID><SumNum>3</SumNum>
+<DeviceList Num="3">
+<Item><DeviceID>12010100001320000011</DeviceID><Status>ON</Status></Item>
+<Item><DeviceID>12010100001340000011</DeviceID><Status>ON</Status></Item>
+<Item><DeviceID>12010100001370000011</DeviceID><Status>ON</Status></Item>
+</DeviceList></Response>"#;
+
+        let channels = adapter.parse_catalog_response(body);
+        assert_eq!(channels.len(), 3);
+        assert_eq!(
+            Gb28181Adapter::alarm_channel_of(&channels).as_deref(),
+            Some("12010100001340000011")
+        );
+    }
+
+    #[test]
+    fn test_alarm_subscribe_targets_alarm_channel() {
+        let deps = ProtocolDeps::for_test();
+        let mut adapter = Gb28181Adapter::new(deps, Arc::new(|_, _| {}), Arc::new(|_| {}));
+        adapter.device_tag = Some("12010100001320000011".to_string());
+        adapter.alarm_channel_tag = Some("12010100001340000011".to_string());
+
+        let request = adapter.build_alarm_subscribe_request(
+            &adapter.alarm_subscribe_target(),
+            "192.168.1.211",
+            5060,
+            "callid",
+            "fromtag",
+            None,
+            2,
+            3600,
+        );
+
+        assert!(
+            request.starts_with("SUBSCRIBE sip:12010100001340000011@192.168.1.211:5060 SIP/2.0")
+        );
+        assert!(request.contains("<DeviceID>12010100001340000011</DeviceID>"));
+    }
+
+    #[test]
+    fn test_alarm_subscribe_falls_back_to_device_tag() {
+        let deps = ProtocolDeps::for_test();
+        let mut adapter = Gb28181Adapter::new(deps, Arc::new(|_, _| {}), Arc::new(|_| {}));
+        adapter.device_tag = Some("12010100001320000011".to_string());
+
+        assert_eq!(
+            adapter.alarm_subscribe_target(),
+            "12010100001320000011".to_string()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_notify_alarm_resolves_device_without_prior_register() {
+        let deps = ProtocolDeps::for_test();
+        let mut adapter = Gb28181Adapter::new(deps, Arc::new(|_, _| {}), Arc::new(|_| {}));
+        // 报警可能先于 REGISTER 到达（例如设备在 UDP 流程上直接推送告警）
+        assert!(adapter.device_tag.is_none());
+
+        let headers = vec![
+            (
+                "Via".to_string(),
+                "SIP/2.0/TCP 192.168.1.211:5060;branch=z9hG4bKnotify".to_string(),
+            ),
+            (
+                "From".to_string(),
+                "<sip:12010100001320000011@192.168.1.211:5060>;tag=devtag".to_string(),
+            ),
+            (
+                "To".to_string(),
+                "<sip:31011500001000000001@3101150000>".to_string(),
+            ),
+            ("Call-ID".to_string(), "notify-call-2".to_string()),
+            ("CSeq".to_string(), "1 NOTIFY".to_string()),
+        ];
+        let body = r#"<Notify>
+  <CmdType>Alarm</CmdType>
+  <DeviceID>12010100001340000011</DeviceID>
+  <AlarmTime>2026-12-19 10:58:47</AlarmTime>
+  <AlarmDescription>移动侦测报警开始</AlarmDescription>
+  <AlarmInfo><AlarmType>MotionDetect</AlarmType></AlarmInfo>
+</Notify>"#;
+
+        let (event, _response) = adapter.handle_notify(&headers, body).await;
+
+        match event {
+            Some(SignalEvent::Alarm {
+                device_tag,
+                channel_tag,
+                alarm_type,
+                ..
+            }) => {
+                assert_eq!(device_tag.as_deref(), Some("12010100001320000011"));
+                assert_eq!(channel_tag.as_deref(), Some("12010100001340000011"));
+                assert_eq!(alarm_type, "motion");
             }
             other => panic!("unexpected event: {:?}", other),
         }
@@ -7515,7 +8154,42 @@ mod tests {
         assert!(response.contains("CSeq: 1 NOTIFY\r\n"));
 
         match event.expect("alarm event") {
-            SignalEvent::Alarm { alarm_type, .. } => assert_eq!(alarm_type, "2"),
+            SignalEvent::Alarm { alarm_type, .. } => assert_eq!(alarm_type, "motion"),
+            other => panic!("unexpected event: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_parse_alarm_event_normalizes_gb_alarm_types() {
+        let deps = ProtocolDeps::for_test();
+        let mut adapter = Gb28181Adapter::new(deps, Arc::new(|_, _| {}), Arc::new(|_| {}));
+        adapter.device_tag = Some("12010100001320000011".to_string());
+        adapter.device_id = Some(5);
+
+        let event_of = |body: &str| {
+            adapter
+                .parse_alarm_event(body)
+                .expect("alarm event")
+        };
+
+        let video_abnormal = r#"<Notify><CmdType>Alarm</CmdType><DeviceID>12010100001320000011</DeviceID>
+            <AlarmMethod>5</AlarmMethod><Info><AlarmType>11</AlarmType></Info></Notify>"#;
+        match event_of(video_abnormal) {
+            SignalEvent::Alarm { alarm_type, .. } => assert_eq!(alarm_type, "video_abnormal"),
+            other => panic!("unexpected event: {:?}", other),
+        }
+
+        let device_alarm_without_type = r#"<Notify><CmdType>Alarm</CmdType><DeviceID>12010100001320000011</DeviceID>
+            <AlarmMethod>2</AlarmMethod></Notify>"#;
+        match event_of(device_alarm_without_type) {
+            SignalEvent::Alarm { alarm_type, .. } => assert_eq!(alarm_type, "external"),
+            other => panic!("unexpected event: {:?}", other),
+        }
+
+        let device_tamper = r#"<Notify><CmdType>Alarm</CmdType><DeviceID>12010100001320000011</DeviceID>
+            <AlarmMethod>2</AlarmMethod><Info><AlarmType>2</AlarmType></Info></Notify>"#;
+        match event_of(device_tamper) {
+            SignalEvent::Alarm { alarm_type, .. } => assert_eq!(alarm_type, "device_tamper"),
             other => panic!("unexpected event: {:?}", other),
         }
     }
